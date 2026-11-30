@@ -1,4 +1,4 @@
-# PrecisionTimer v12 — the measured board
+# PrecisionTimer v13 — the measured board
 
 v11 replaces the score with things that were measured on six years of history and still held in
 the most recent three: a market trend state with an exposure gate, a rank of the top coins, calibrated price ranges and

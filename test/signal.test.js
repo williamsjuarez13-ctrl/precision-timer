@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DAY, buildSeries } from '../engine/series.js';
-import { gatePath, exposurePath, actionOf, briefingFor } from '../engine/signal.js';
+import { gatePath, gateConfirm, closeForRsi, exposurePath, actionOf, briefingFor } from '../engine/signal.js';
+import { rsi } from '../engine/indicators.js';
 import config from '../pt.config.js';
 import { makeMarket } from './helpers.js';
 
@@ -14,6 +15,39 @@ test('gate: 2/1 switches at 2 and 1; hysteresis keeps state in between; null unt
   // before breadth existed only two facts: thresholds shift down by one
   assert.deepEqual(gatePath([{ trend: 1, full: 2 }, { trend: 0, full: 2 }], { gateOnAt: 2, gateOffAt: 1 }), [true, false]);
   assert.deepEqual(gatePath([null, { trend: 2, full: 3 }, null], { gateOnAt: 2, gateOffAt: 1 }), [null, true, true]);
+});
+
+test('gate: under the 200-day EMA an ON reading must repeat before the gate turns ON; exits are never delayed', () => {
+  const R = { gateOnAt: 2, gateOffAt: 1, bearConfirmDays: 3 };
+  const rd = a => a.map(([trend, above200]) => ({ trend, full: 3, above200 }));
+  // a two-day ON flicker under the 200d is skipped; the third close in a row turns it ON; the first OFF reading turns it OFF
+  assert.deepEqual(gatePath(rd([[0, false], [2, false], [2, false], [1, false], [2, false], [2, false], [2, false], [2, false], [1, false]]), R),
+    [false, false, false, false, false, false, true, true, false]);
+  // above the 200d one close is enough — and crossing above it mid-wait ends the wait at once
+  assert.deepEqual(gatePath(rd([[1, true], [2, true], [1, true], [2, true]]), R), [false, true, false, true]);
+  assert.deepEqual(gatePath(rd([[1, false], [2, false], [2, true]]), R), [false, false, true]);
+  // once ON it stays ON through a dip back under the 200d as long as the reading says ON
+  assert.deepEqual(gatePath(rd([[2, true], [2, false], [2, false], [1, false]]), R), [true, true, true, false]);
+  // bearConfirmDays 1 (or readings without above200) = the old behaviour
+  assert.deepEqual(gatePath(rd([[0, false], [2, false], [1, false]]), { ...R, bearConfirmDays: 1 }), [false, true, false]);
+  assert.deepEqual(gatePath([{ trend: 2, full: 3 }, { trend: 1, full: 3 }], R), [true, false]);
+  // progress report for the page
+  assert.deepEqual(gateConfirm(rd([[0, false], [2, false], [2, false]]), R), { need: 3, have: 2, waiting: true });
+  assert.deepEqual(gateConfirm(rd([[0, false], [2, false], [2, false], [2, false]]), R), { need: 3, have: 3, waiting: false });
+  assert.deepEqual(gateConfirm(rd([[0, true], [1, true]]), R), { need: 1, have: 0, waiting: false });
+  // no look-ahead: the path up to day k is the same whatever comes after
+  const full = rd([[0, false], [2, false], [2, false], [2, false], [1, false], [2, true], [0, true]]), g = gatePath(full, R);
+  for (let k = 1; k <= full.length; k++) assert.deepEqual(gatePath(full.slice(0, k), R), g.slice(0, k));
+});
+
+test('closeForRsi: the close it names really is where RSI crosses the target', () => {
+  const c = []; let p = 100; for (let i = 0; i < 300; i++) { p *= 1 + 0.012 * Math.sin(i / 7) - 0.003; c.push(p); }
+  for (const target of [30, 50, 70]) {
+    const x = closeForRsi(c, target);
+    assert.ok(x > 0);
+    const at = v => rsi(c.concat([v])).at(-1);
+    assert.ok(at(x * 1.0005) > target && at(x * 0.9995) < target, `target ${target}`);
+  }
 });
 
 test('actions: the word for every exposure move', () => {
@@ -68,6 +102,15 @@ test('briefing: names the action, since when, and what would change it', () => {
   assert.ok(b.next.some(n => n.to === 0 && /stop/.test(n.when)) && b.next.some(n => n.to === 1));
   const b2 = briefingFor(S, path, 250, 'OFF', 0, C, config.regime);
   assert.equal(b2.action, 'STAY OUT'); assert.ok(b2.next[0].to === 1);
+  // the day before the tranche is bought it names the exact close that buys it — and that close is the one that did
+  const pre = briefingFor(S, path, i - 1, 'OFF', 0, C, config.regime), trig = pre.next.find(n => n.to === C.size);
+  assert.ok(trig && trig.level > 0 && /next daily close is above/.test(trig.when));
+  assert.ok(S.c[i] > trig.level, 'the entry close was above the level named the day before');
+  assert.ok(trig.level >= S.h[i - 1], 'never below the prior day\'s high');
+  // wording of the gate trigger: plain above the 200-day EMA, "in a row" under it
+  const R3 = { ...config.regime, bearConfirmDays: 3 };
+  assert.match(briefingFor(S, path, 250, 'OFF', 1, C, R3, { above200: true }).next[0].when, /reaches 2\/3/);
+  assert.match(briefingFor(S, path, 250, 'OFF', 2, C, R3, { above200: false, confirm: { need: 3, have: 1, waiting: true } }).next[0].when, /3 daily closes in a row.*close 1 of 3/);
 });
 
 test('board: every briefed coin gets a signal, consistent with the gate', async () => {
@@ -84,4 +127,8 @@ test('board: every briefed coin gets a signal, consistent with the gate', async 
     assert.equal(s.history.close.length, s.history.x.length);
   }
   assert.equal(b.market.history.at(-1).gate, b.market.gate);
+  // the market block says what BTC must do at the next close, and where the confirmation stands
+  assert.ok(b.market.flip.btc200 > 0 && b.market.flip.btc30 > 0);
+  assert.ok(b.market.confirm.need >= 1 && b.market.confirm.have >= 0 && typeof b.market.confirm.waiting === 'boolean');
+  assert.ok(!('above200' in b.market.history[0]));
 });
