@@ -1,10 +1,10 @@
-// PrecisionTimer v11 — POLICY. Every tunable rule lives here and nowhere else.
+// PrecisionTimer — POLICY. Every tunable rule lives here and nowhere else.
 // Edit this file in GitHub (pencil icon) → commit → Vercel redeploys and the hourly scan picks it up.
 // Anything under `universe`, `rank`, `regime` or `plan` changes what the engine measures, so after
 // changing those run the "PrecisionTimer calibrate" workflow (Actions tab) to re-measure the model.
 
 export default {
-  version: '12.0.0',
+  version: '13.0.0',
 
   // Where the hourly scan stores its output (board, ledger, scorecard). The page reads it from here.
   repo: 'williamsjuarez13-ctrl/precision-timer',
@@ -31,6 +31,9 @@ export default {
     gateOnAt: 2,                   // exposure gate turns ON when at least this many of the 3 trend facts are true…
     gateOffAt: 1,                  // …and OFF when this many or fewer are. 2/1 = no hysteresis (tested 3/1, 3/0, 2/0:
                                    // fewer flips, but lower returns since 2020 — docs/EVIDENCE.md, section 7)
+    bearConfirmDays: 3,            // while BTC is under its own 200-day EMA, the ON reading must repeat this many daily closes in a
+                                   // row before the gate turns ON (1 = off). Exits are never delayed. Tested 3-7: all better than 1
+                                   // since 2022 in both universes, no period worse (docs/EVIDENCE.md, section 8)
     washoutMedianRsi: 35,          // whole-market oversold flag
   },
 
