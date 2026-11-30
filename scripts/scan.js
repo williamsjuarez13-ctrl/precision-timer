@@ -60,18 +60,23 @@ function eventsDigest(evs, board, model) {
   return L.join('\n');
 }
 // The daily briefing as text: one line per coin, actions that changed at this close first.
+// " · ON reading, close 2 of 3" while a bear-market ON reading is still being confirmed, else ""
+const confirmText = m => (m.confirm && m.confirm.waiting ? ` · ON reading, close ${m.confirm.have} of ${m.confirm.need} needed` : '');
 export function briefingLines(board) {
   const sigs = Object.entries(board.signals || {}); if (!sigs.length) return [];
   sigs.sort((a, b) => (b[1].changedToday ? 1 : 0) - (a[1].changedToday ? 1 : 0));
   return sigs.map(([sym, s]) => {
     const why = s.mode === 'trend' ? `market trend ${s.trend}/3` : s.mode === 'capitulation' ? `capitulation tranche since ${s.cap.since} @ ${fmtPrice(s.cap.entry)}, stop ${fmtPrice(s.cap.stop)}` : s.exit ? `capitulation tranche closed (${s.exit})` : `market trend ${s.trend}/3`;
-    const nxt = s.next[0] ? ` · next: ${s.next[0].to > s.exposure ? 'BUY' : 'SELL'} when ${s.next[0].when}` : '';
+    // what would change it: buy triggers when out or half in, sell triggers when in (at most two, nearest first as the engine lists them)
+    const verb = n => (n.to > s.exposure ? (s.exposure === 0 ? 'BUY ' : 'ADD to ') + Math.round(n.to * 100) + '%' : n.to === 0 ? 'SELL' : 'TRIM');
+    const list = s.next.filter(n => (s.exposure >= 1 ? n.to < s.exposure : true)).slice(0, 2).map(n => `${verb(n)} when ${n.when}`);
+    const nxt = list.length ? ` · next: ${list.join(' | ')}` : '';
     return `${s.changedToday ? '▶ ' : ''}${sym} ${fmtPrice(s.price)}: ${s.action} — ${Math.round(s.exposure * 100)}% (${why})${s.changedToday ? '' : ` since ${s.since}`}${nxt}`;
   });
 }
 function heartbeatText(board, card, model, state) {
   const m = board.market, rows = new Map([...board.rows, ...(board.extra || [])].map(r => [r.sym, r]));
-  const L = [`PrecisionTimer daily — close of ${board.asOf}`, `Market: trend ${m.trend}/3, exposure gate ${m.gate} for ${m.gateDays}d · breadth ${pc(m.breadth50)} · median RSI ${m.medianRsi}${m.washout ? ' (washout)' : ''}`, '', 'BRIEFING', ...briefingLines(board), ''];
+  const L = [`PrecisionTimer daily — close of ${board.asOf}`, `Market: trend ${m.trend}/3, exposure gate ${m.gate} for ${m.gateDays}d${confirmText(m)} · breadth ${pc(m.breadth50)} · median RSI ${m.medianRsi}${m.washout ? ' (washout)' : ''}`, '', 'BRIEFING', ...briefingLines(board), ''];
   for (const s of board.holdings) { const r = rows.get(s); if (!r) continue; const b = r.bands[7];
     L.push(`${s} ${fmtPrice(r.price)} (7d ${sg(r.chg7)}) · ${r.rank ? `rank #${r.rank}/${board.rows.length} ${r.tier}` : 'outside the universe'} · 7d 80% range ${b ? fmtPrice(b.p10) + '–' + fmtPrice(b.p90) : '—'}`); }
   for (const lv of board.levels.filter(l => l.kind === 'watch')) L.push(`${lv.sym} ${lv.label} ${fmtPrice(lv.level)} (${sg(lv.distPct)}): touch 7d ${pc(lv.touch7)} · 30d ${pc(lv.touch30)}`);
@@ -126,6 +131,9 @@ export async function runScan({ client, now = Date.now(), dataDir, config, model
   const push = (id, kind, title, text) => { if (!state.sent.includes(id)) { alerts.push({ id, at: new Date(now).toISOString(), kind, title, text }); state.sent.push(id); } };
   if (newDay) {
     if (A.gateFlip && state.gate && state.gate !== board.market.gate) push(`gate|${board.asOf}`, 'gate', `Exposure gate ${board.market.gate}`, gateText(board, model));
+    // heads-up on the first ON reading that still has to be confirmed (BTC under its 200-day EMA)
+    else if (A.gateFlip && board.market.confirm && board.market.confirm.waiting && board.market.confirm.have === 1) push(`pending|${board.asOf}`, 'gate', 'Gate reading ON — not confirmed yet',
+      [`The market trend reached ${board.market.trend}/3 at the ${board.asOf} close, but BTC is under its 200-day EMA, so the gate needs ${board.market.confirm.need} such closes in a row before it turns ON. This was close 1.`, '', 'No change to any signal yet.'].join('\n'));
     const changed = Object.entries(board.signals || {}).filter(([, s]) => s.changedToday);
     if (A.signalChange && changed.length) push(`signal|${board.asOf}`, 'signal', `${changed.map(([sym, s]) => `${sym} ${s.action}`).join(', ')}`,
       [`SIGNAL CHANGE at the ${board.asOf} close`, ...briefingLines(board).filter(l => l.startsWith('▶')).map(l => l.slice(2)), '', `Market trend ${board.market.trend}/3, gate ${board.market.gate}.`].join('\n'));
