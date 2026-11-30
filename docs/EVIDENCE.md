@@ -208,3 +208,58 @@ Across BTC, ETH, SOL, BNB, XRP, LINK and AVAX it caught a median 47–73% of eac
 of each big fall. It is late at both ends by construction and changes position about 20 times a year,
 many of them small whipsaw losses. No rule tested here called a top: the 100% SELL is the gate turning
 OFF, which in 2026 came 14% below the September high — and that was the best of everything tested.
+
+## 8. v13 — fewer false starts (30 Nov 2026)
+
+Review after the November drop. The v12 rules applied to 2026 (closes through 29 Nov): BTC +12% against −32% for holding,
+ETH +18% against −44%, SOL +6% / −43%, BNB +12% / −36%, XRP −5% / −49%, LINK +1% / −25%, AVAX +9% / −48%. Every coin fell
+24–31% after the 22 Oct exit. Nearly all of the year's gain came from one spell (19 Aug → 22 Oct); six or seven short
+spells between January and May, each a gate that turned ON for 1–15 days while BTC was still under its 200-day EMA, gave
+back 5% (BTC) to 18% (AVAX).
+
+Where the short spells come from — every gate-ON spell, by where BTC stood on the entry day and how long the spell lasted
+(average return of the test coins from the entry close to the exit close):
+
+| entered with BTC… | lasted | research universe 2018→ | engine universe mid-2020→ |
+|---|---|---|---|
+| under its 200-day EMA | 1–2 days | 11 spells, 0 winners, −3.5% each | 7 spells, 0 winners, −2.9% each |
+| under its 200-day EMA | 3–9 days | 5 spells, 1 winner | 3 spells, 1 winner |
+| under its 200-day EMA | 10+ days | 9 spells, 8 winners, the four longest +41% each | 5 spells, 5 winners, the two longest +17% each |
+| above its 200-day EMA | 1–2 days | 30 spells, 6 winners, −3.3% each | 17 spells, 3 winners, −3.0% each |
+| above its 200-day EMA | 30+ days | 13 spells, 12 winners, +95% each | 12 spells, 11 winners, +183% each |
+
+Long spells that begin above the 200-day EMA pay several times more than those that begin under it, so waiting costs more
+there. That is what the tests found:
+
+| Rule family tested (about 100 variants in all) | What happened |
+|---|---|
+| **Entry confirmation only while BTC is under its 200-day EMA** (ON reading must repeat N closes; exits immediate) | N = 3, 4, 5, 7 all better than no confirmation in 2022-26 in both universes; 2017-21 and 2024-25 unchanged; no period worse at N = 3. N = 2 slightly worse (it buys the second day of a two-day flicker). **Adopted, N = 3** (`regime.bearConfirmDays`). |
+| Entry confirmation in every regime; exit confirmation above the 200-day EMA | Fewer flips, but worse in the engine universe (the first days of the long spells are the best ones). Rejected. |
+| Breadth latch (ON at 50–65%, OFF at 30–50%), smoothed breadth, a ± band or smoothed comparator on BTC's 30-day change | Better with one breadth definition, worse with the other. Not robust. Rejected. |
+| Macro vetoes: Nasdaq-100 / S&P 500 above their 200-, 100- or 50-day average, dollar index, VIX, 10-year yield, high-yield bonds | As a veto or a fourth vote none beat the plain gate in 2022-26 (+9% to +21%/yr against +21%): crypto's own trend already carries that information, and a veto keeps you out of rallies that start while stocks or the dollar still look bad. Asking for a rising Nasdaq or rising credit *only while BTC is under its 200-day EMA* helped about as much as the three-close rule — the same idea, with an outside data dependency. Rejected. |
+| Trailing profit lock (10–30% or 3–6 ATR off the peak close, with and without a minimum gain, two re-entry rules) | 14 variants, none better than the gate's own exit out of sample. Rejected — no rule tested so far calls tops. |
+| Relative strength vs BTC (hold the alt only above its 30/50/100/200-day average against BTC, otherwise BTC or cash) | Helped in 2024-25 (BTC led), hurt in 2017-21 (alts led). Regime-dependent. Rejected. |
+| Capitulation tranche: scale to 100% on reclaiming the 50-day EMA; tranche size 0.33 / 0.75 / 1 | No edge; size only trades return against drawdown. Left at 0.5. Holding the tranche while an ON reading waits for confirmation was worse than managing it as usual. |
+| Funding rate (BTC, ETH perpetuals, 2020→): trim or exit on crowded longs, buy on negative funding | The most crowded tenth of days was followed by the *best* 30-day returns. No rule helped. Rejected. |
+| Valuation tranche (hold 25–50% while price is under the average holder's cost, MVRV < 1 / 0.9 / 0.8) | Mixed by threshold and coin; three or four past episodes. Rejected as a rule. |
+
+What the three-close rule did:
+
+| | with it | without it |
+|---|---|---|
+| research universe, 8 coins, 2022-26 (average CAGR / max drawdown) | +25% / −48%, better on 8 of 8 coins | +21% / −52% |
+| research universe, 2017-21 | unchanged | |
+| engine universe, 10 coins, mid-2020→ | +89% / −54%, better on 8 of 10 | +87% / −57% |
+| engine universe, since 2022 | +27% / −51% | +25% / −53% |
+| the seven briefed coins in 2026 (average, to 29 Nov) | +14.9%, 6 gate flips | +7.6%, 16 gate flips |
+| gate flips per year, mid-2020→ | 17 | 19 |
+
+Its cost: a rally that starts under the 200-day EMA is joined two closes later, so the median share of each big rally caught
+falls (BTC 57% → 51%, ETH 69% → 64%, XRP 73% → 54%); total return was still better or equal on 14 of the 15 tracked coins
+(DOGE worse). And its weakness as evidence: the idea came from looking at 2026, so 2026 is not an independent test; outside
+2026 the gain is small and shows only in 2022-23. `model/REPORT.md` section 3b re-measures it at every calibration, coin by
+coin, next to the same rule without it.
+
+Also in v13: each briefing names the exact close that would buy the capitulation tranche (the higher of the prior day's high
+and the close that puts RSI back over 30), and the Market panel shows the two BTC levels behind the trend facts for the next
+close.
