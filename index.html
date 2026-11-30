@@ -31,7 +31,7 @@ h3{font-size:15px;font-weight:600;margin-bottom:6px}
 .note{font-size:12.5px;color:var(--txt2)}.muted{color:var(--txt3)}.mono{font-family:var(--mono)}
 .alert{border-radius:10px;padding:10px 12px;margin-bottom:12px;font-size:13px;border:1px solid var(--border);display:flex;gap:8px;align-items:flex-start}
 .alert b{font-weight:600}.alert.critical{border-color:var(--critical)}.alert.warning{border-color:var(--warning)}
-.grid{display:grid;gap:14px}@media(min-width:860px){.g2{grid-template-columns:1.1fr .9fr}.g3{grid-template-columns:repeat(3,1fr)}}
+.grid{display:grid;gap:14px}.grid>*{min-width:0}#age{white-space:normal;border-radius:14px;max-width:100%}@media(min-width:860px){.g2{grid-template-columns:1.1fr .9fr}.g3{grid-template-columns:repeat(3,1fr)}}
 .hero{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:10px}
 .hero .big{font-size:44px;font-weight:700;letter-spacing:-.02em;line-height:1}.hero .lbl{font-size:15px;color:var(--txt2)}
 .facts{display:grid;gap:6px;margin:10px 0 4px}.fact{display:flex;gap:8px;align-items:center;font-size:13.5px}
@@ -73,7 +73,7 @@ footer{color:var(--txt3);font-size:12px;margin-top:22px}
 <body>
 <div class="W">
   <header>
-    <div class="logo">Precision<span>Timer</span><small>v12 · measured</small></div>
+    <div class="logo">Precision<span>Timer</span><small id="ver">v13 · measured</small></div>
     <span class="sp"></span>
     <span class="chip" id="age"><span class="dot"></span><span>loading…</span></span>
     <a class="chip" href="classic.html">Classic dashboard</a>
@@ -141,6 +141,7 @@ async function load() {
 
 /* ───────── header + banners ───────── */
 function renderHead() {
+  $('ver').textContent = 'v' + String(board.version || config.version).split('.')[0] + ' · measured';
   const ageMin = (Date.now() - Date.parse(board.generatedAt)) / 60e3, closeAgeH = (Date.now() - Date.parse(board.asOfCloseTime)) / 3600e3;
   const st = closeAgeH > 36 ? 'critical' : ageMin > 180 ? 'warning' : 'good';
   $('age').className = 'chip st-' + st; $('age').lastChild.textContent = `${st === 'good' ? 'Current' : st === 'warning' ? 'Aging' : 'STALE'} · close of ${board.asOf} · prices ${ago(board.generatedAt)} · ${source}`;
@@ -176,6 +177,13 @@ function breadthChart(hist) {
   svg.addEventListener('pointerleave', () => { cur.style.display = 'none'; hideTip(); });
   return svg;
 }
+// While BTC is under its 200-day average an ON reading has to repeat before the gate turns ON — say so, and how far along it is.
+function confirmNote(m) {
+  const n = config.regime.bearConfirmDays || 1, cf = m.confirm;
+  if (!(n > 1) || !cf || m.gate === 'ON' || m.components.btcAbove200) return null;
+  return h('p', { class: 'note', style: 'margin:8px 0 2px' }, h('b', {}, cf.waiting ? `ON reading — close ${cf.have} of ${cf.need}. ` : `Needs ${n} closes in a row. `),
+    `BTC is under its 200-day average, so the gate turns ON only after ${config.regime.gateOnAt}/3 or better at ${n} daily closes in a row. Above the average one close is enough, and it always turns OFF at the first OFF reading.`);
+}
 function renderMarket() {
   const m = board.market, c = m.components, st = model.market.byTrend[m.trend], g = model.market.gateCurves;
   const fact = (ok, text) => h('div', { class: 'fact' }, h('span', { class: 'ic ' + (ok ? 'y' : 'n'), 'aria-hidden': 'true' }, ok ? '✓' : '✕'), h('span', {}, h('span', { class: 'muted' }, ok ? 'Yes — ' : 'No — '), text));
@@ -185,9 +193,10 @@ function renderMarket() {
     h('div', { class: 'hero' }, h('span', { class: 'big' }, m.trend + '/3'), h('span', { class: 'lbl' }, 'trend facts true · exposure gate '), h('span', { class: 'chip st-' + (m.gate === 'ON' ? 'good' : 'critical') }, h('span', { class: 'dot' }), `${m.gate} for ${m.gateDays} day${m.gateDays === 1 ? '' : 's'}`),
       m.washout && h('span', { class: 'chip st-warning' }, h('span', { class: 'dot' }), 'washout: median RSI ' + m.medianRsi)),
     h('div', { class: 'facts' },
-      fact(c.btcAbove200, `BTC closed ${sg(m.btcVs200)} vs its 200-day average`),
-      fact(c.btc30dUp, `BTC is ${sg(m.btc30d)} over 30 days`),
+      fact(c.btcAbove200, `BTC closed ${sg(m.btcVs200)} vs its 200-day average${m.flip && m.flip.btc200 ? ` (${fp(m.flip.btc200)})` : ''}`),
+      fact(c.btc30dUp, `BTC is ${sg(m.btc30d)} over 30 days${m.flip && m.flip.btc30 ? ` (at the next close it must be above ${fp(m.flip.btc30)})` : ''}`),
       fact(c.breadthOk, `${pc(m.breadth50)} of the ${m.members} coins are above their 50-day average (needs ${pc(config.regime.breadthThreshold)})`)),
+    confirmNote(m),
     breadthChart(m.history),
     h('h3', { style: 'margin-top:12px' }, `What followed the ${st.days} days like this since ${model.fittedFrom.slice(0, 4)} — next 30 days`),
     h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, ''), h('th', {}, 'Median'), h('th', {}, 'Ended higher'), h('th', {}, 'Fell 10%+'))), h('tbody', {}, rows))),
@@ -357,9 +366,13 @@ function renderBriefing() {
       h('ul', {}, ...s.next.map(n => h('li', {}, h('b', {}, n.to > s.exposure ? (s.exposure === 0 ? 'BUY ' : 'ADD ') + Math.round(n.to * 100) + '%' : (n.to === 0 ? 'SELL all' : 'TRIM')), ' when ' + n.when))),
       rec && rec.all ? h('div', { class: 'note', style: 'margin-top:6px' }, `This rule on ${sym} since ${rec.all.from.slice(0, 4)}: ${sg(rec.all.cagrPct, 0)}/yr, worst drop ${sg(rec.all.maxDrawdownPct, 0)} — holding: ${sg(rec.all.holdCagrPct, 0)}/yr, ${sg(rec.all.holdMaxDrawdownPct, 0)}. In the market ${pc(rec.all.exposure)} of days, ~${Math.round(rec.all.changesPerYear)} changes a year.`) : null); });
   const m = board.market;
+  // share of big rallies caught / big falls taken, straight from the model (range across the briefed coins)
+  const caps = syms.map(sym => sigs[sym].record && sigs[sym].record.capture).filter(c => c && c.rallyShare !== null && c.fallShare !== null);
+  const span = k => { const v = caps.map(c => Math.round(c[k] * 100)); return Math.min(...v) === Math.max(...v) ? v[0] + '%' : `${Math.min(...v)}–${Math.max(...v)}%`; };
+  const capText = caps.length ? `: over its history it caught a median ${span('rallyShare')} of each big rally (by coin) and took ${span('fallShare')} of each big fall.` : '.';
   $('briefing').replaceChildren(h('h2', {}, 'Daily briefing — close of ' + board.asOf),
     h('p', { class: 'note', style: 'margin-bottom:10px' }, changed.length ? h('b', {}, `Changed today: ${changed.map(sym => `${sym} ${sigs[sym].action}`).join(', ')}. `) : 'No changes at this close. ',
-      `Market trend ${m.trend}/3, gate ${m.gate} for ${m.gateDays} days. Shaded on each chart: when the signal was in (dark = 100%, light = 50% capitulation tranche); green dot = buy, red dot = sell. It will not catch the exact top or bottom: since 2020 it caught a median 47–73% of each big rally (by coin) and took 25–48% of each big fall.`),
+      `Market trend ${m.trend}/3, gate ${m.gate} for ${m.gateDays} days. Shaded on each chart: when the signal was in (dark = 100%, light = 50% capitulation tranche); green dot = buy, red dot = sell. It will not catch the exact top or bottom${capText}`),
     h('div', { class: 'brief' }, cards));
 }
 
