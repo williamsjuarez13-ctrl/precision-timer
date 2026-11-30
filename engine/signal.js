@@ -6,6 +6,11 @@
 //      regime.gateOffAt are; anything in between keeps the previous state (hysteresis). The default 2/1
 //      has no in-between: ON at 2+, OFF at 0-1. Hysteresis variants (3/1, 3/0, 2/0) flipped less but
 //      returned less since 2020 with this universe (docs/EVIDENCE.md, section 7), so they are not used.
+//      While BTC is under its own 200-day EMA the ON reading must repeat for regime.bearConfirmDays daily
+//      closes in a row before the gate turns ON (a bear-market rally has to prove itself); above the
+//      200-day EMA one close is enough, and the gate always turns OFF at the first OFF reading. Measured
+//      2018-2026: every ON spell that began under the 200-day EMA and lasted one or two days lost money
+//      (docs/EVIDENCE.md, section 8).
 //      Gate ON → 100% of the coin's allocation. Gate OFF → 0%, except:
 //
 //   2. CAPITULATION TRANCHE (only while the gate is OFF, only for capitulation.coins). After a coin's daily RSI has been at or below
@@ -16,19 +21,43 @@
 //
 // The same functions drive the backtest (scripts/calibrate.js) and the live board, so the record shown
 // next to a signal is the record of exactly this rule.
+import { rsi } from './indicators.js';
 
-// readings: [{ trend, full }] oldest → newest; full = number of trend facts available that day (3, or 2
-// before breadth existed). Returns true / false per reading, or null until the first decisive reading.
-export function gatePath(readings, R) {
-  const out = []; let on = null;
+// readings: [{ trend, full, above200 }] oldest → newest; full = number of trend facts available that day (3, or 2
+// before breadth existed); above200 = BTC closed above its 200-day EMA (false switches the confirmation on;
+// leave it out and one close is always enough). One walk gives the gate per day (true / false, or null until
+// the first decisive reading) and the current run of "would be ON" closes.
+function walk(readings, R) {
+  const path = []; let on = null, streak = 0; const need = Math.max(1, R.bearConfirmDays || 1);
   for (const x of readings) {
-    if (!x || x.trend === null || x.trend === undefined) { out.push(on); continue; }
+    if (!x || x.trend === null || x.trend === undefined) { path.push(on); continue; }
     const shift = 3 - (x.full ?? 3);
-    if (x.trend >= R.gateOnAt - shift) on = true;
-    else if (x.trend <= R.gateOffAt - shift) on = false;
-    out.push(on);
+    const wantOn = x.trend >= R.gateOnAt - shift, wantOff = x.trend <= R.gateOffAt - shift;
+    streak = wantOn ? streak + 1 : 0;
+    if (wantOff) on = false;
+    else if (wantOn && on !== true) on = !(x.above200 === false && streak < need);
+    path.push(on);
   }
-  return out;
+  return { path, streak, need };
+}
+export function gatePath(readings, R) { return walk(readings, R).path; }
+
+// Where the confirmation stands at the latest reading: need = closes required today (1 above the 200-day EMA),
+// have = ON readings in a row so far, waiting = the reading says ON but the gate is still OFF.
+export function gateConfirm(readings, R) {
+  const w = walk(readings, R); let last = null;
+  for (let j = readings.length - 1; j >= 0 && !last; j--) if (readings[j] && readings[j].trend !== null && readings[j].trend !== undefined) last = readings[j];
+  const need = last && last.above200 === false ? w.need : 1;
+  return { need, have: Math.min(w.streak, need), waiting: w.path.length > 0 && w.path[w.path.length - 1] !== true && w.streak > 0 };
+}
+
+// The next daily close that would put RSI(n) exactly at `target`, given the closes so far (RSI rises with the
+// close, so bisect on the engine's own rsi()). null if it is outside half … one and a half times the last close.
+export function closeForRsi(closes, target, n = 14) {
+  const last = closes[closes.length - 1], at = x => { const v = rsi(closes.concat([x]), n); return v[v.length - 1] - target; };
+  let lo = last * 0.5, hi = last * 1.5; if (!(at(lo) < 0) || !(at(hi) > 0)) return null;
+  for (let k = 0; k < 48; k++) { const m = (lo + hi) / 2; if (at(m) > 0) hi = m; else lo = m; }
+  return hi;
 }
 
 // Exposure path for one coin. S = buildSeries() result; gateOf(t) → true / false / null for the daily bar
@@ -68,11 +97,17 @@ export function actionOf(a, b) {
 }
 
 // Today's briefing for one coin, from its exposure path. Plain facts the page and alerts print as is.
-export function briefingFor(S, path, i, gate, trend, C, R) {
+// M (optional) = { above200, confirm } for the market: whether BTC is above its 200-day EMA and where the
+// confirmation stands (gateConfirm) — only used to word what would turn the gate ON.
+export function briefingFor(S, path, i, gate, trend, C, R, M = {}) {
   const p = path[i]; if (!p) return null;
   const prev = path[i - 1] || { x: 0 };
   let k = i; while (k > 0 && path[k - 1] && Math.abs(path[k - 1].x - p.x) < 1e-9) k--;
   const e = S.e200[i], d = e > 0 ? S.c[i] / e - 1 : null, r = S.rsi[i];
+  const confirmDays = Math.max(1, R.bearConfirmDays || 1), cf = M.confirm;
+  const gateOn = M.above200 === false && confirmDays > 1
+    ? `the market trend holds ${R.gateOnAt}/3 or better for ${confirmDays} daily closes in a row (now ${trend}/3${cf && cf.have ? `, close ${cf.have} of ${cf.need}` : ''})`
+    : `the market trend reaches ${R.gateOnAt}/3 (now ${trend}/3)`;
   const next = [];
   if (p.mode === 'trend') {
     next.push({ to: 0, when: `the market trend falls to ${R.gateOffAt}/3 or lower (now ${trend}/3)` });
@@ -81,12 +116,18 @@ export function briefingFor(S, path, i, gate, trend, C, R) {
     next.push({ to: 0, when: `a close below ${round(p.cap.stop)} (stop: the 20-day low at entry)`, level: p.cap.stop });
     const held = Math.round((S.t[i] - p.cap.t) / 864e5);
     next.push({ to: 0, when: `${Math.max(0, C.maxDays - held)} more days pass without either (time limit)` });
-    next.push({ to: 1, when: `the market trend reaches ${R.gateOnAt}/3 (now ${trend}/3)` });
+    next.push({ to: 1, when: gateOn });
   } else {
-    next.push({ to: 1, when: `the market trend reaches ${R.gateOnAt}/3 (now ${trend}/3)` });
+    next.push({ to: 1, when: gateOn });
     const capOn = C.size > 0 && (!C.coins || C.coins.includes(S.sym));
     if (!capOn) { /* no capitulation tranche for this coin */ }
-    else if (d !== null && d <= -C.below200) next.push({ to: C.size, when: `RSI crosses back above ${C.rsi} with a close above the prior day's high (RSI now ${r === null ? '—' : r.toFixed(1)}; ${Math.round(-d * 100)}% under the 200-day EMA)` });
+    else if (d !== null && d <= -C.below200 && r !== null && r <= C.rsi) {
+      // the tranche can trigger at the very next close: say which close does it
+      const need = closeForRsi(S.c.slice(0, i + 1), C.rsi), level = need === null ? null : Math.max(need, S.h[i]);
+      if (level !== null && level <= e * (1 - C.below200)) next.push({ to: C.size, when: `the next daily close is above ${roundUp(level)} (that puts RSI back over ${C.rsi} and the close over the prior day's high; RSI now ${r.toFixed(1)})`, level });
+      else next.push({ to: C.size, when: `RSI crosses back above ${C.rsi} with a close above the prior day's high (RSI now ${r.toFixed(1)}; ${Math.round(-d * 100)}% under the 200-day EMA)` });
+    }
+    else if (d !== null && d <= -C.below200) next.push({ to: C.size, when: `RSI first falls to ${C.rsi} or lower, then crosses back above it with a close above the prior day's high (RSI now ${r === null ? '—' : r.toFixed(1)}; ${Math.round(-d * 100)}% under the 200-day EMA)` });
     else if (d !== null) next.push({ to: C.size, when: `the coin falls at least ${Math.round(C.below200 * 100)}% under its 200-day EMA (≈ ${round(e * (1 - C.below200))}; now ${d >= 0 ? '+' : ''}${Math.round(d * 100)}%), then RSI crosses back above ${C.rsi}` });
   }
   return {
@@ -96,3 +137,5 @@ export function briefingFor(S, path, i, gate, trend, C, R) {
   };
 }
 const round = x => (x >= 1000 ? Math.round(x).toLocaleString('en-US') : x >= 1 ? +x.toFixed(2) : +x.toPrecision(3));
+// for "close above X": never print a number a hair below the real level
+const roundUp = x => (x >= 1000 ? Math.ceil(x).toLocaleString('en-US') : x >= 1 ? Math.ceil(x * 100) / 100 : +x.toPrecision(4));
