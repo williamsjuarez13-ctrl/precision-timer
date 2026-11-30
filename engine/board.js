@@ -10,7 +10,7 @@ import { rankUniverse } from './rank.js';
 import { marketState } from './regime.js';
 import { eventsAt, planFor } from './detectors.js';
 import { bands, touchProb, isExtrapolated } from './forecast.js';
-import { gatePath, exposurePath, briefingFor } from './signal.js';
+import { gatePath, gateConfirm, exposurePath, briefingFor } from './signal.js';
 
 const pct = (a, b) => (b > 0 ? (a / b - 1) * 100 : null);
 
@@ -82,15 +82,18 @@ export function buildBoard({ seriesList, live = {}, now, model, config }) {
   const snap = snapshot(seriesList, t, config);
   if (snap.members.length < Math.min(30, config.universe.size * 0.3)) throw new Error(`universe has only ${snap.members.length} members — data is incomplete`);
 
-  // market history (≈180 days, using today's candidate set). The gate has hysteresis, so its state today
-  // depends on the path: it is replayed over this window from the first decisive reading.
+  // market history (≈180 days, using today's candidate set). The gate depends on the path (hysteresis, and the
+  // confirmation while BTC is under its 200-day EMA): it is replayed over this window from the first decisive reading.
   const HIST = 180, hist = [];
   for (let d = HIST - 1; d >= 1; d--) {
     const s = snapshot(seriesList, t - d * DAY, config, { withEvents: false });
-    if (s.btc && s.members.length >= 20) hist.push({ t: t - d * DAY, day: iso(t - d * DAY), trend: s.market.trend, breadth50: r(s.market.breadth50, 3) });
+    if (s.btc && s.members.length >= 20) hist.push({ t: t - d * DAY, day: iso(t - d * DAY), trend: s.market.trend, breadth50: r(s.market.breadth50, 3), above200: s.market.components.btcAbove200 });
   }
-  hist.push({ t, day: iso(t), trend: snap.market.trend, breadth50: r(snap.market.breadth50, 3) });
-  const gp = gatePath(hist.map(h => ({ trend: h.trend, full: 3 })), config.regime);
+  hist.push({ t, day: iso(t), trend: snap.market.trend, breadth50: r(snap.market.breadth50, 3), above200: snap.market.components.btcAbove200 });
+  const readings = hist.map(h => ({ trend: h.trend, full: 3, above200: h.above200 }));
+  const gp = gatePath(readings, config.regime), confirm = gateConfirm(readings, config.regime);
+  // what BTC has to do at the NEXT daily close for each of its two facts (the 30-day comparison then looks at the close 29 bars back)
+  const bN = btcS.n - 1, flip = { btc200: sig(btcS.e200[bN]), btc30: bN >= 29 ? sig(btcS.c[bN - 29]) : null };
   hist.forEach((h, j) => { h.gate = gp[j] === true ? 'ON' : 'OFF'; h.gateKnown = gp[j] !== null; });
   snap.market.gate = hist[hist.length - 1].gate;
   const gateOn = new Map(hist.map((h, j) => [h.t, gp[j]]));
@@ -145,7 +148,7 @@ export function buildBoard({ seriesList, live = {}, now, model, config }) {
     if (i < 201) continue;
     const from = Math.max(201, i - HIST + 1);
     const path = exposurePath(S, tt => (gateOn.has(tt) ? gateOn.get(tt) : null), from, C);
-    const b = briefingFor(S, path, i, snap.market.gate, snap.market.trend, C, config.regime);
+    const b = briefingFor(S, path, i, snap.market.gate, snap.market.trend, C, config.regime, { above200: snap.market.components.btcAbove200, confirm });
     if (!b) continue;
     const days = [], close = [], x = [];
     for (let j = from; j <= i; j++) { days.push(iso(S.t[j])); close.push(sig(S.c[j])); x.push(path[j] ? path[j].x : 0); }
@@ -168,7 +171,7 @@ export function buildBoard({ seriesList, live = {}, now, model, config }) {
     // describe the OLD rules. Fix: run the calibrate workflow.
     configDrift: JSON.stringify(model.config) !== JSON.stringify({ universe: config.universe, rank: config.rank, regime: config.regime, plan: config.plan, signal: config.signal }),
     market: { ...snap.market, breadth50: r(snap.market.breadth50, 3), breadth200: r(snap.market.breadth200, 3), medianRsi: r(snap.market.medianRsi, 1),
-      btcVs200: r(snap.market.btcVs200, 2), btc30d: r(snap.market.btc30d, 2), gateDays, trendDays, history: hist.map(({ t: _t, ...h }) => h) },
+      btcVs200: r(snap.market.btcVs200, 2), btc30d: r(snap.market.btc30d, 2), gateDays, trendDays, confirm, flip, history: hist.map(({ t: _t, above200: _a, ...h }) => h) },
     holdings: (config.holdings || []).filter(s => bySym.has(s) || extra.some(x => x.sym === s)),
     track: (config.track || []).filter(s => bySym.has(s) || extra.some(x => x.sym === s)),
     notInUniverse: wanted.filter(s => !bySym.has(s)),      // held / tracked but outside today's universe (shown without a rank)
