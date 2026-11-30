@@ -113,8 +113,9 @@ async function main() {
     mkt[D] = { ...snap.market, n: snap.members.length };
     for (const m of snap.members) { if (m.rankPct === null) continue; R.D.push(D); R.S.push(m.S); R.i.push(m.i); R.q.push(m.quintile); R.tier.push(m.tier); R.rp.push(m.rankPct); R.sg.push(m.f.sigma); R.ev.push(m.events); }
   }
-  // the gate has hysteresis: replay it day by day over the whole history
-  { const gp = gatePath(mkt.map(m => (m ? { trend: m.trend, full: 3 } : null)), config.regime);
+  // the gate depends on the path (hysteresis, confirmation under the 200-day EMA): replay it day by day over the whole history
+  const readings = mkt.map(m => (m ? { trend: m.trend, full: 3, above200: m.components.btcAbove200 } : null));
+  { const gp = gatePath(readings, config.regime);
     for (let D = 0; D < T; D++) if (mkt[D]) mkt[D].gate = gp[D] === true ? 'ON' : 'OFF'; }
   const N = R.D.length;
   log(`replay done in ${((Date.now() - t00) / 1000).toFixed(1)}s — ${N} member-days, ${mkt.filter(Boolean).length} days with a universe`);
@@ -190,8 +191,20 @@ async function main() {
 
   /* ───────── 4b. DAILY SIGNAL (engine/signal.js) — the record printed next to every briefing ───────── */
   const signal = { coins: {}, note: 'decision at the daily close, held to the next close; 0.10% cost per unit of exposure changed' };
-  { const gp = gatePath(mkt.map(m => (m ? { trend: m.trend, full: 3 } : null)), config.regime);
+  { const gp = gatePath(readings, config.regime);
     const gateOf = tt => { const D = dayIdx(tt); return D >= 0 && D < T && mkt[D] ? gp[D] : null; };
+    // the same rule without the confirmation under the 200-day EMA — printed next to the shipped rule so its effect stays visible
+    const confirmDays = Math.max(1, config.regime.bearConfirmDays || 1);
+    const gp1 = confirmDays > 1 ? gatePath(readings, { ...config.regime, bearConfirmDays: 1 }) : null;
+    const gate1Of = tt => { const D = dayIdx(tt); return D >= 0 && D < T && mkt[D] ? gp1[D] : null; };
+    { let n = 0, n1 = 0, p = null, p1 = null, c = 0; for (let D = 0; D < T; D++) { if (!mkt[D]) continue; c++; if (p !== null && gp[D] !== p) n++; p = gp[D]; if (gp1) { if (p1 !== null && gp1[D] !== p1) n1++; p1 = gp1[D]; } }
+      signal.gate = { confirmDays, flipsPerYear: rd(n / (c / 365), 1), flipsPerYearNoConfirm: gp1 ? rd(n1 / (c / 365), 1) : null }; }
+    // share of each big rally caught / each big fall taken (swings of 25%+ for BTC, 30%+ for the rest, on closes)
+    const zigzag = (S, lo, th) => { const piv = []; let dir = 0, ext = S.c[lo], ei = lo;
+      for (let i = lo + 1; i < S.n; i++) { const q = S.c[i];
+        if (dir >= 0) { if (q > ext) { ext = q; ei = i; } else if (q <= ext * (1 - th)) { piv.push({ i: ei, type: 'H', p: ext }); dir = -1; ext = q; ei = i; } }
+        if (dir === -1) { if (q < ext) { ext = q; ei = i; } else if (q >= ext * (1 + th)) { piv.push({ i: ei, type: 'L', p: ext }); dir = 1; ext = q; ei = i; } } }
+      return piv; };
     const v11Of = tt => { const D = dayIdx(tt); return D >= 0 && D < T && mkt[D] ? mkt[D].trend >= 2 : null; };
     const firstD = mkt.findIndex(Boolean);
     const sim = (S, xs, lo, hi) => {            // xs[i] = exposure decided at close i
@@ -222,9 +235,17 @@ async function main() {
         if (ci !== null && p.mode !== 'capitulation') { capTrades.push({ day: isoDay(S.t[ci]), entry: S.c[ci], exit: S.c[i], exitDay: isoDay(S.t[i]), how: p.mode === 'trend' ? 'gate ON (kept, now 100%)' : p.exit, retPct: rd((S.c[i] / S.c[ci] - 1) * 100, 1) }); ci = null; } }
       const after = { buy: [], sell: [] };
       for (let i = lo0 + 1; i + 30 < S.n; i++) { const a = xs[i - 1], b = xs[i]; if (a === 0 && b > 0) after.buy.push(S.c[i + 30] / S.c[i] - 1); if (a > 0 && b === 0) after.sell.push(S.c[i + 30] / S.c[i] - 1); }
+      let noConfirm = null;
+      if (gp1) { const x1 = exposurePath(S, gate1Of, lo0, config.signal.capitulation).map(p => (p ? p.x : 0)), slim = o => ({ cagrPct: o.cagrPct, maxDrawdownPct: o.maxDrawdownPct, changesPerYear: o.changesPerYear });
+        noConfirm = { all: slim(sim(S, x1, lo0, hi)), test: splitI > lo0 ? slim(sim(S, x1, splitI, hi)) : null }; }
+      const piv = zigzag(S, lo0, sym === 'BTC' ? 0.25 : 0.30), up = [], dn = [];
+      for (let k = 0; k + 1 < piv.length; k++) { const a = piv[k], b = piv[k + 1]; let g = 1; for (let i = a.i + 1; i <= b.i; i++) g *= 1 + xs[i - 1] * (S.c[i] / S.c[i - 1] - 1); (a.type === 'L' ? up : dn).push(Math.log(g) / Math.log(b.p / a.p)); }
+      const med = a => (a.length ? quant([...a].sort((x, y) => x - y), 0.5) : null);
       signal.coins[sym] = {
         all: sim(S, xs, lo0, hi), test: splitI > lo0 ? sim(S, xs, splitI, hi) : null,
         v11: { all: sim(S, old, lo0, hi), test: splitI > lo0 ? sim(S, old, splitI, hi) : null },
+        noConfirm,
+        capture: { rallies: up.length, rallyShare: rd(med(up), 3), falls: dn.length, fallShare: rd(med(dn), 3) },
         capitulation: { n: capTrades.length, hit: capTrades.length ? rd(capTrades.filter(x => x.retPct > 0).length / capTrades.length, 3) : null, medianPct: capTrades.length ? rd(quant(capTrades.map(x => x.retPct).sort((a, b) => a - b), 0.5), 1) : null, recent: capTrades.slice(-6) },
         after30: { buy: dist(after.buy), sell: dist(after.sell) },
       };
@@ -389,10 +410,12 @@ function report(m) {
   L.push('', '| just being in the tier (no event) | period | n | 7d excess | 30d excess | plan mean R |', '|---|---|---|---|---|---|');
   for (const tier of ['leader', 'middle', 'laggard']) for (const e of ['all', 'test']) { const o = m.events.tierBaseline[tier][e]; L.push(`| ${tier} | ${e === 'test' ? 'since ' + m.split.slice(0, 4) : 'all'} | ${o.n} | ${o[7] ? f(o[7].excessMean) + '%' : '—'} | ${o[30] ? f(o[30].excessMean) + '%' : '—'} | ${o.plan ? f(o.plan.meanR, 3) : '—'} |`); }
   const V = m.forecast.validation[m.forecast.validation.chosen];
-  L.push('', `## 3b. Daily signal — market gate (ON at ${m.config.regime.gateOnAt}/3, OFF at ${m.config.regime.gateOffAt}/3) + half-size capitulation tranche`, '',
-    '| coin | period | signal CAGR / max DD | buy & hold CAGR / max DD | v11 gate CAGR / max DD | in market | changes / yr | capitulation trades (hit) |', '|---|---|---|---|---|---|---|---|');
-  for (const [sym, c] of Object.entries(m.signal.coins)) for (const e of ['all', 'test']) { const s = c[e], v = c.v11[e]; if (!s) continue;
-    L.push(`| ${sym} | ${e === 'test' ? 'since ' + m.split.slice(0, 4) : s.from.slice(0, 4) + '→'} | ${f(s.cagrPct, 0)}% / ${f(s.maxDrawdownPct, 0)}% | ${f(s.holdCagrPct, 0)}% / ${f(s.holdMaxDrawdownPct, 0)}% | ${f(v.cagrPct, 0)}% / ${f(v.maxDrawdownPct, 0)}% | ${pc(s.exposure)} | ${s.changesPerYear} | ${e === 'all' ? `${c.capitulation.n} (${pc(c.capitulation.hit)})` : ''} |`); }
+  const G = m.signal.gate, cd = G && G.confirmDays > 1;
+  L.push('', `## 3b. Daily signal — market gate (ON at ${m.config.regime.gateOnAt}/3, OFF at ${m.config.regime.gateOffAt}/3${cd ? `; under BTC's 200-day EMA the ON reading must repeat for ${G.confirmDays} closes` : ''}) + half-size capitulation tranche`, '',
+    cd ? `Gate flips per year: ${G.flipsPerYear} with the ${G.confirmDays}-close rule, ${G.flipsPerYearNoConfirm} without it.` : `Gate flips per year: ${G ? G.flipsPerYear : '—'}.`, '',
+    `| coin | period | signal CAGR / max DD | buy & hold CAGR / max DD | ${cd ? 'without the ' + G.confirmDays + '-close rule | ' : ''}plain gate, no tranche | in market | changes / yr | capitulation trades (hit) | rallies caught / falls taken (median share) |`, `|---|---|---|---|${cd ? '---|' : ''}---|---|---|---|---|`);
+  for (const [sym, c] of Object.entries(m.signal.coins)) for (const e of ['all', 'test']) { const s = c[e], v = c.v11[e], nc = c.noConfirm && c.noConfirm[e]; if (!s) continue;
+    L.push(`| ${sym} | ${e === 'test' ? 'since ' + m.split.slice(0, 4) : s.from.slice(0, 4) + '→'} | ${f(s.cagrPct, 0)}% / ${f(s.maxDrawdownPct, 0)}% | ${f(s.holdCagrPct, 0)}% / ${f(s.holdMaxDrawdownPct, 0)}% | ${cd ? (nc ? `${f(nc.cagrPct, 0)}% / ${f(nc.maxDrawdownPct, 0)}%` : '—') + ' | ' : ''}${f(v.cagrPct, 0)}% / ${f(v.maxDrawdownPct, 0)}% | ${pc(s.exposure)} | ${s.changesPerYear} | ${e === 'all' ? `${c.capitulation.n} (${pc(c.capitulation.hit)})` : ''} | ${e === 'all' && c.capture ? `${pc(c.capture.rallyShare)} of ${c.capture.rallies} / ${pc(c.capture.fallShare)} of ${c.capture.falls}` : ''} |`); }
   L.push('', `## 4. Ranges and touch probabilities — out-of-sample check: fitted before ${m.split}, scored after (tables: ${m.forecast.mode})`, '',
     '| horizon | 80% band held | 50% band held | closed below the 5% line | closed above the 95% line |', '|---|---|---|---|---|');
   for (const k of [7, 30]) L.push(`| ${k}d | ${pc(V.bands[k].in80)} | ${pc(V.bands[k].in50)} | ${pc(V.bands[k].below05)} | ${pc(V.bands[k].above95)} |`);
