@@ -263,3 +263,30 @@ coin, next to the same rule without it.
 Also in v13: each briefing names the exact close that would buy the capitulation tranche (the higher of the prior day's high
 and the close that puts RSI back over 30), and the Market panel shows the two BTC levels behind the trend facts for the next
 close.
+
+## 9. The close, on time (30 Nov 2026)
+
+The signal is decided at the daily close (00:00 UTC) and every figure above assumes it is acted on there. Two checks.
+
+**The page.** GitHub starts the "hourly" scan only every 5 to 11 hours on this repository (29–30 Nov: 06:50, 16:07, 23:01,
+04:03, 15:11 UTC). The page asked the on-demand endpoint only when the scan was more than 3 hours old, so a scan that ran
+shortly before a close kept the previous close on screen, marked "Current", for up to 3 hours after it. The page now asks
+the endpoint as soon as the scan is a close behind (each close has its own cache entry, so an answer computed before a
+close is never served after it), says so when neither source has the new close yet, and reloads 100 seconds after every
+close.
+
+**What acting late costs.** The v13 signal on the seven briefed coins, mid-2020 to 30 Nov 2026, with every change executed
+some hours after the close on hourly prices (0.10% cost per unit of exposure changed, as everywhere else):
+
+| executed | at the close | 1 h late | 2 h | 4 h | 8 h | 12 h | 24 h | 48 h |
+|---|---|---|---|---|---|---|---|---|
+| average CAGR, mid-2020→ | +85.9% | +85.9% | +80.5% | +80.4% | +77.3% | +78.4% | +65.0% | +54.0% |
+| average CAGR, since 2024 | +14.7% | +15.7% | +10.1% | +10.8% | +15.7% | +15.4% | +12.0% | +4.3% |
+
+On a typical change it makes no difference: the median fill up to 12 hours late was within 0.25% of the close price, and
+late buys were on average slightly cheaper. The cost sits in a handful of exits made the evening before the fall
+continued. Sold 2 hours late, the exit of 2 Feb 2025 cost 12% and that of 4 Aug 2024 9% (average of the seven coins);
+sold a day late, the exit of 8 Nov 2022 cost 21% (SOL 42%). Between 2 and 12 hours the estimate is noisy — it is those
+few days, and whether the hour fell before or after the bounce; at 24 and 48 hours the cost shows in both periods.
+
+In practice: a BUY loses nothing measurable by waiting a few hours; a SELL is the one to act on the same evening.
