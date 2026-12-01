@@ -75,7 +75,7 @@ engine/                 the maths, shared by the page, the scan, the endpoint an
 scripts/calibrate.js    backtest + measurement → model/
 scripts/scan.js         hourly: board, ledger, scoring, alerts → pt-data branch
 scripts/paper-run.js    replays the real scan over a past window
-api/board.js            on-demand board (fallback when the scan is not running)
+api/board.js            on-demand board (used when the scan is missing, old, or a daily close behind)
 index.html              the board            classic.html   v9.4
 test/                   npm test — no look-ahead, live/backtest parity, ledger, scan
 tools/patch-classic.mjs every change made to v9.3, as code
