@@ -120,15 +120,24 @@ const rowOf = sym => all().find(r => r.sym === sym);
 
 /* ───────── data ───────── */
 async function getJson(url) { const r = await fetch(url, { cache: 'no-store' }); if (!r.ok) throw new Error(url.split('?')[0].split('/').pop() + ' → HTTP ' + r.status); return r.json(); }
+// Daily candles close at 00:00 UTC and signals only change then: the newest candle that has closed (90 s allowed for
+// the exchange to settle it), and when the next one closes.
+const DAY = 864e5;
+const lastCloseDay = () => new Date(Math.floor((Date.now() - 90e3) / DAY) * DAY - DAY).toISOString().slice(0, 10);
+const nextCloseAt = () => (Math.floor(Date.now() / DAY) + 1) * DAY;
 async function load() {
   const local = new URLSearchParams(location.search).get('data');          // ?data=data → read a local scan output folder
   const base = local ? local.replace(/\/$/, '') : `https://raw.githubusercontent.com/${config.repo}/${config.dataBranch}`;
   const bust = '?t=' + Math.floor(Date.now() / 300e3);
   let scan = null, live = null, errs = [];
   try { scan = await getJson(`${base}/board.json${bust}`); } catch (e) { errs.push(e.message); }
-  const stale = !scan || Date.now() - Date.parse(scan.generatedAt) > 3 * 3600e3;
-  if (stale && !local) { try { live = await getJson('/api/board'); } catch (e) { errs.push(e.message); } }
-  board = live && (!scan || Date.parse(live.generatedAt) > Date.parse(scan.generatedAt)) ? live : scan;
+  // Ask the on-demand endpoint when the scan is missing, old, or still on the close before the newest one: GitHub
+  // starts the scan hours late, and a signal that changed at the close must not wait for it. The query gives each
+  // close its own cache entry, so an answer computed before a close is never served after it.
+  const want = lastCloseDay();
+  const stale = !scan || scan.asOf < want || Date.now() - Date.parse(scan.generatedAt) > 3 * 3600e3;
+  if (stale && !local) { try { live = await getJson('/api/board?close=' + want); } catch (e) { errs.push(e.message); } }
+  board = live && (!scan || live.asOf > scan.asOf || (live.asOf === scan.asOf && Date.parse(live.generatedAt) > Date.parse(scan.generatedAt))) ? live : scan;
   scanBoard = scan;
   source = board === live ? (scan ? `prices on demand · scan ran ${ago(scan.generatedAt)}` : 'computed on demand') : 'scan';
   try { card = await getJson(`${base}/scorecard.json${bust}`); } catch { card = null; }
@@ -143,10 +152,12 @@ async function load() {
 function renderHead() {
   $('ver').textContent = 'v' + String(board.version || config.version).split('.')[0] + ' · measured';
   const ageMin = (Date.now() - Date.parse(board.generatedAt)) / 60e3, closeAgeH = (Date.now() - Date.parse(board.asOfCloseTime)) / 3600e3;
-  const st = closeAgeH > 36 ? 'critical' : ageMin > 180 ? 'warning' : 'good';
-  $('age').className = 'chip st-' + st; $('age').lastChild.textContent = `${st === 'good' ? 'Current' : st === 'warning' ? 'Aging' : 'STALE'} · close of ${board.asOf} · prices ${ago(board.generatedAt)} · ${source}`;
+  const late = board.asOf < lastCloseDay();          // a newer daily candle has closed than the one this page shows
+  const st = closeAgeH > 36 ? 'critical' : late || ageMin > 180 ? 'warning' : 'good';
+  $('age').className = 'chip st-' + st; $('age').lastChild.textContent = `${st === 'good' ? 'Current' : st === 'critical' ? 'STALE' : late ? 'Behind a close' : 'Aging'} · close of ${board.asOf} · prices ${ago(board.generatedAt)} · ${source}`;
   const B = [];
   if (st === 'critical') B.push(h('div', { class: 'alert critical' }, h('span', {}, '✕'), h('span', {}, h('b', {}, 'Stale. '), `The newest daily close on this page is ${board.asOf}. Nothing below reflects the market since then.`)));
+  else if (late) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, `The ${lastCloseDay()} close is not on this page yet. `), `The signals below are from the close of ${board.asOf}. The page asks again every 5 minutes.`)));
   // The scan only needs to catch each daily close (00:00 UTC). GitHub starts scheduled runs late or skips
   // some, so "behind" means: no scan at all, no run for 26h, or a daily close more than 8h old not logged yet.
   const scanAgeH = scanBoard ? (Date.now() - Date.parse(scanBoard.generatedAt)) / 3600e3 : Infinity;
@@ -372,7 +383,7 @@ function renderBriefing() {
   const capText = caps.length ? `: over its history it caught a median ${span('rallyShare')} of each big rally (by coin) and took ${span('fallShare')} of each big fall.` : '.';
   $('briefing').replaceChildren(h('h2', {}, 'Daily briefing — close of ' + board.asOf),
     h('p', { class: 'note', style: 'margin-bottom:10px' }, changed.length ? h('b', {}, `Changed today: ${changed.map(sym => `${sym} ${sigs[sym].action}`).join(', ')}. `) : 'No changes at this close. ',
-      `Market trend ${m.trend}/3, gate ${m.gate} for ${m.gateDays} days. Shaded on each chart: when the signal was in (dark = 100%, light = 50% capitulation tranche); green dot = buy, red dot = sell. It will not catch the exact top or bottom${capText}`),
+      `Signals only change at the daily close; the next one is ${new Date(nextCloseAt()).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} your time. Market trend ${m.trend}/3, gate ${m.gate} for ${m.gateDays} days. Shaded on each chart: when the signal was in (dark = 100%, light = 50% capitulation tranche); green dot = buy, red dot = sell. It will not catch the exact top or bottom${capText}`),
     h('div', { class: 'brief' }, cards));
 }
 
@@ -382,6 +393,8 @@ function render() {
 }
 load().catch(e => { $('banners').replaceChildren(h('div', { class: 'alert critical' }, h('span', {}, '✕'), h('span', {}, h('b', {}, 'Page error. '), String(e && e.message || e)))); });
 setInterval(() => load().catch(() => {}), 5 * 60e3);
+// and once right after each daily close, when the signals can change
+(function atClose() { const t = Math.floor(Date.now() / DAY) * DAY + 100e3; setTimeout(() => { load().catch(() => {}); atClose(); }, (t > Date.now() + 1e3 ? t : t + DAY) - Date.now()); })();
 </script>
 </body>
 </html>
