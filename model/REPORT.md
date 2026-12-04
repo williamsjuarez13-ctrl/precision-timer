@@ -76,8 +76,8 @@ Gate flips per year: 17 with the 3-close rule, 19.1 without it.
 |---|---|---|---|---|---|---|---|---|---|
 | BTC | 2020→ | +59% / -37% | +33% / -77% | +59% / -37% | +58% / -38% | 52% | 19.3 | 5 (60%) | 51% of 9 / 41% of 9 |
 | BTC | since 2024 | +23% / -27% | +11% / -53% | +23% / -27% | +22% / -27% | 53% | 24.8 |  |  |
-| ETH | 2020→ | +109% / -47% | +36% / -79% | +106% / -47% | +93% / -43% | 55% | 19.4 | 7 (71%) | 64% of 11 / 34% of 11 |
-| ETH | since 2024 | +38% / -47% | -11% / -68% | +36% / -47% | +29% / -43% | 56% | 25.5 |  |  |
+| ETH | 2020→ | +115% / -42% | +36% / -79% | +112% / -42% | +93% / -43% | 55% | 19.9 | 9 (78%) | 68% of 11 / 34% of 11 |
+| ETH | since 2024 | +46% / -42% | -11% / -68% | +44% / -42% | +29% / -43% | 56% | 25.9 |  |  |
 | SOL | 2021→ | +144% / -48% | +34% / -96% | +136% / -53% | +136% / -53% | 45% | 18.8 | 0 (—) | 47% of 20 / 25% of 20 |
 | SOL | since 2024 | +1% / -48% | -15% / -76% | -3% / -52% | -3% / -52% | 47% | 22.8 |  |  |
 | BNB | 2020→ | +109% / -41% | +71% / -71% | +109% / -41% | +109% / -41% | 49% | 17.9 | 0 (—) | 55% of 9 / 25% of 9 |
@@ -104,6 +104,15 @@ Gate flips per year: 17 with the 3-close rule, 19.1 without it.
 | LTC | since 2024 | +17% / -49% | -19% / -71% | +12% / -49% | +12% / -49% | 47% | 22.8 |  |  |
 | UNI | 2021→ | +13% / -70% | -29% / -94% | +5% / -75% | +5% / -75% | 44% | 19.2 | 0 (—) | 31% of 17 / 31% of 17 |
 | UNI | since 2024 | +30% / -66% | -15% / -87% | +20% / -69% | +20% / -69% | 47% | 22.8 |  |  |
+
+Half-size buy by entry — the turn (RSI back over 30 with a close above the prior day's high) and the flush (a low 10% or more under the prior close, closing in the upper half of the day's range):
+
+| coin | entry | trades | winners | median result | median deepest dip before the exit | signal without the flush entry: CAGR / max DD, and since the split |
+|---|---|---|---|---|---|---|
+| BTC | turn | 5 | 60% | +6.3% | -8.7% |  |
+| BTC | flush | 0 | — | — | — | +59% / -37%, +23% / -27% |
+| ETH | turn | 3 | 100% | +13.7% | -9.6% |  |
+| ETH | flush | 6 | 67% | +8.4% | -8.4% | +109% / -47%, +38% / -47% |
 
 ## 4. Ranges and touch probabilities — out-of-sample check: fitted before 2024-01-01, scored after (tables: bucketed)
 
