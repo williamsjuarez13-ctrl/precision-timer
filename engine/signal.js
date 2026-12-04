@@ -13,11 +13,15 @@
 //      (docs/EVIDENCE.md, section 8).
 //      Gate ON → 100% of the coin's allocation. Gate OFF → 0%, except:
 //
-//   2. CAPITULATION TRANCHE (only while the gate is OFF, only for capitulation.coins). After a coin's daily RSI has been at or below
-//      signal.capitulation.rsi and crosses back above it, with a close above the prior day's high, while
-//      the coin is at least `below200` under its 200-day EMA → buy `size` (half). Sell it all when the
-//      rally reaches the 200-day zone (RSI ≥ exitRsi and within exitWithin200 of the EMA), on a close
-//      below the 20-day low at entry, or after maxDays. If the gate turns ON meanwhile, it becomes 100%.
+//   2. CAPITULATION TRANCHE (only while the gate is OFF, only for capitulation.coins). While the coin is at
+//      least `below200` under its 200-day EMA, buy `size` (half) on either of two closes:
+//        a. the turn: daily RSI has been at or below signal.capitulation.rsi and crosses back above it,
+//           with a close above the prior day's high;
+//        b. the flush: a day whose low is at least flush.drop under the prior close and that closes in the
+//           upper flush.close of its range (docs/EVIDENCE.md, section 10).
+//      Sell it all when the rally reaches the 200-day zone (RSI ≥ exitRsi and within exitWithin200 of the
+//      EMA), on a close below the 20-day low at entry (on a flush day that is nearly always the day's own low), or after
+//      maxDays. If the gate turns ON meanwhile, it becomes 100%.
 //
 // The same functions drive the backtest (scripts/calibrate.js) and the live board, so the record shown
 // next to a signal is the record of exactly this rule.
@@ -60,9 +64,17 @@ export function closeForRsi(closes, target, n = 14) {
   return hi;
 }
 
+// A flush-reversal day: the low is at least F.drop under the prior close and the close is in the upper part of
+// the day's range (F.close = 0.5 → the upper half). Known only at the close, like everything else here.
+export function isFlush(S, i, F) {
+  if (!F || i < 1 || !(S.c[i - 1] > 0)) return false;
+  const range = S.h[i] - S.l[i];
+  return range > 0 && S.l[i] <= S.c[i - 1] * (1 - F.drop) && S.c[i] - S.l[i] >= F.close * range;
+}
+
 // Exposure path for one coin. S = buildSeries() result; gateOf(t) → true / false / null for the daily bar
 // opening at t; from = first index to evaluate. Returns an array aligned to S: null before `from`, else
-// { x, mode: 'trend' | 'capitulation' | 'cash', exit?, cap? }.
+// { x, mode: 'trend' | 'capitulation' | 'cash', exit?, cap? } — cap.why says which entry bought it ('rsi' | 'flush').
 export function exposurePath(S, gateOf, from, C) {
   const path = new Array(S.n).fill(null); let cap = null;
   const capOn = C.size > 0 && (!C.coins || C.coins.includes(S.sym));
@@ -72,9 +84,10 @@ export function exposurePath(S, gateOf, from, C) {
     const r = S.rsi[i], rp = S.rsi[i - 1], e = S.e200[i];
     const d = e > 0 ? S.c[i] / e - 1 : null;
     if (!cap) {
-      if (capOn && r !== null && rp !== null && d !== null && rp <= C.rsi && r > C.rsi && d <= -C.below200 && S.c[i] > S.h[i - 1]) {
+      const turn = r !== null && rp !== null && rp <= C.rsi && r > C.rsi && S.c[i] > S.h[i - 1];
+      if (capOn && d !== null && d <= -C.below200 && (turn || isFlush(S, i, C.flush))) {
         let lo = Infinity; for (let j = Math.max(0, i - C.stopLookback + 1); j <= i; j++) lo = Math.min(lo, S.l[j]);
-        cap = { i, t: S.t[i], entry: S.c[i], stop: lo };
+        cap = { i, t: S.t[i], entry: S.c[i], stop: lo, why: turn ? 'rsi' : 'flush' };
         path[i] = { x: C.size, mode: 'capitulation', cap: { ...cap } }; continue;
       }
       path[i] = { x: 0, mode: 'cash' }; continue;
@@ -113,7 +126,7 @@ export function briefingFor(S, path, i, gate, trend, C, R, M = {}) {
     next.push({ to: 0, when: `the market trend falls to ${R.gateOffAt}/3 or lower (now ${trend}/3)` });
   } else if (p.mode === 'capitulation') {
     next.push({ to: 0, when: `RSI reaches ${C.exitRsi} within ${Math.round(C.exitWithin200 * 100)}% of the 200-day EMA (≈ ${round(e * (1 - C.exitWithin200))} or higher)`, level: e * (1 - C.exitWithin200) });
-    next.push({ to: 0, when: `a close below ${round(p.cap.stop)} (stop: the 20-day low at entry)`, level: p.cap.stop });
+    next.push({ to: 0, when: `the daily close is below ${round(p.cap.stop)} (stop: the 20-day low at entry)`, level: p.cap.stop });
     const held = Math.round((S.t[i] - p.cap.t) / 864e5);
     next.push({ to: 0, when: `${Math.max(0, C.maxDays - held)} more days pass without either (time limit)` });
     next.push({ to: 1, when: gateOn });
@@ -129,6 +142,11 @@ export function briefingFor(S, path, i, gate, trend, C, R, M = {}) {
     }
     else if (d !== null && d <= -C.below200) next.push({ to: C.size, when: `RSI first falls to ${C.rsi} or lower, then crosses back above it with a close above the prior day's high (RSI now ${r === null ? '—' : r.toFixed(1)}; ${Math.round(-d * 100)}% under the 200-day EMA)` });
     else if (d !== null) next.push({ to: C.size, when: `the coin falls at least ${Math.round(C.below200 * 100)}% under its 200-day EMA (≈ ${round(e * (1 - C.below200))}; now ${d >= 0 ? '+' : ''}${Math.round(d * 100)}%), then RSI crosses back above ${C.rsi}` });
+    // the second way in: a flush-reversal day (isFlush) — tomorrow's low needed for it is known today
+    if (capOn && C.flush && d !== null && d <= -C.below200) {
+      const level = S.c[i] * (1 - C.flush.drop);
+      next.push({ to: C.size, when: `the next day trades down to ${round(level)} or lower (${Math.round(C.flush.drop * 100)}% under this close) and still closes in the ${C.flush.close === 0.5 ? 'upper half' : `top ${Math.round((1 - C.flush.close) * 100)}%`} of its range`, level });
+    }
   }
   return {
     exposure: p.x, mode: p.mode, action: actionOf(prev.x, p.x), changedToday: Math.abs(prev.x - p.x) > 1e-9, exit: p.exit || null,
