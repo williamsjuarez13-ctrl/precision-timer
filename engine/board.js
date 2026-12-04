@@ -153,7 +153,7 @@ export function buildBoard({ seriesList, live = {}, now, model, config }) {
     const days = [], close = [], x = [];
     for (let j = from; j <= i; j++) { days.push(iso(S.t[j])); close.push(sig(S.c[j])); x.push(path[j] ? path[j].x : 0); }
     signals[sym] = { ...b, since: iso(S.t[b.since]), sincePrice: sig(b.sincePrice), rsi: r(b.rsi, 1), vs200: r(b.vs200, 4), e200: sig(S.e200[i]),
-      cap: b.cap && { since: iso(b.cap.t), entry: sig(b.cap.entry), stop: sig(b.cap.stop) },
+      cap: b.cap && { since: iso(b.cap.t), entry: sig(b.cap.entry), stop: sig(b.cap.stop), why: b.cap.why || 'rsi' },
       next: b.next.map(n => ({ ...n, level: n.level === undefined ? undefined : sig(n.level) })),
       price: sig(live[sym] > 0 ? live[sym] : S.c[i]), close: sig(S.c[i]), history: { days, close, x }, record: measured[sym] || null };
   }

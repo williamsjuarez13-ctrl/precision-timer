@@ -66,10 +66,11 @@ export function briefingLines(board) {
   const sigs = Object.entries(board.signals || {}); if (!sigs.length) return [];
   sigs.sort((a, b) => (b[1].changedToday ? 1 : 0) - (a[1].changedToday ? 1 : 0));
   return sigs.map(([sym, s]) => {
-    const why = s.mode === 'trend' ? `market trend ${s.trend}/3` : s.mode === 'capitulation' ? `capitulation tranche since ${s.cap.since} @ ${fmtPrice(s.cap.entry)}, stop ${fmtPrice(s.cap.stop)}` : s.exit ? `capitulation tranche closed (${s.exit})` : `market trend ${s.trend}/3`;
-    // what would change it: buy triggers when out or half in, sell triggers when in (at most two, nearest first as the engine lists them)
+    const why = s.mode === 'trend' ? `market trend ${s.trend}/3` : s.mode === 'capitulation' ? `capitulation tranche (${s.cap.why === 'flush' ? 'flush day' : 'RSI turn'}) since ${s.cap.since} @ ${fmtPrice(s.cap.entry)}, stop ${fmtPrice(s.cap.stop)}` : s.exit ? `capitulation tranche closed (${s.exit})` : `market trend ${s.trend}/3`;
+    // what would change it: buy triggers when out or half in, sell triggers when in (at most three, in the engine's order —
+    // out of the market that is the gate, then the two ways into the half-size tranche)
     const verb = n => (n.to > s.exposure ? (s.exposure === 0 ? 'BUY ' : 'ADD to ') + Math.round(n.to * 100) + '%' : n.to === 0 ? 'SELL' : 'TRIM');
-    const list = s.next.filter(n => (s.exposure >= 1 ? n.to < s.exposure : true)).slice(0, 2).map(n => `${verb(n)} when ${n.when}`);
+    const list = s.next.filter(n => (s.exposure >= 1 ? n.to < s.exposure : true)).slice(0, 3).map(n => `${verb(n)} when ${n.when}`);
     const nxt = list.length ? ` · next: ${list.join(' | ')}` : '';
     return `${s.changedToday ? '▶ ' : ''}${sym} ${fmtPrice(s.price)}: ${s.action} — ${Math.round(s.exposure * 100)}% (${why})${s.changedToday ? '' : ` since ${s.since}`}${nxt}`;
   });

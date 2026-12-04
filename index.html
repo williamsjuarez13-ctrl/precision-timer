@@ -58,6 +58,8 @@ input[type=number]{width:110px;font-family:var(--mono)}label{font-size:12px;colo
 .act i{width:8px;height:8px;border-radius:50%;background:var(--txt3)}
 .act.buy i,.act.add i,.act.hold i{background:var(--good)}.act.sell i,.act.trim i{background:var(--critical)}.act.out i{background:var(--txt3)}.act.half i{background:var(--warning)}
 .sig ul{margin:6px 0 0;padding-left:16px;font-size:12.5px;color:var(--txt2)}.sig li{margin:2px 0}.sig li b{color:var(--txt)}
+.addr{width:min(100%,430px);font-family:var(--mono);font-size:12.5px}.gt th{white-space:normal;vertical-align:bottom}.gt td{vertical-align:top}.gt .sub{font-size:11.5px;color:var(--txt3)}.gbar{max-width:560px}@media(max-width:520px){.gt{font-size:12.5px}.gt td,.gt th{padding:6px 5px}}
+.gh{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:12px}.gh h2{margin:0}.gh button{padding:2px 8px;font-size:12px}
 .tile{border:1px solid var(--border);border-radius:10px;padding:10px 12px}.tile .v{font-size:22px;font-weight:600;letter-spacing:-.01em}.tile .l{font-size:12px;color:var(--txt3)}.tile .s{font-size:11.5px;color:var(--txt2);margin-top:2px}
 .meter{position:relative;height:6px;border-radius:4px;background:var(--border);margin-top:8px}.meter b{position:absolute;left:0;top:0;bottom:0;border-radius:4px;background:var(--band50)}.meter u{position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--txt)}
 svg{display:block;width:100%;overflow:visible}svg text{font-family:var(--mono);font-size:10.5px;fill:var(--txt2)}
@@ -79,7 +81,9 @@ footer{color:var(--txt3);font-size:12px;margin-top:22px}
     <a class="chip" href="classic.html">Classic dashboard</a>
   </header>
   <div id="banners"></div>
+  <div id="guardBanner"></div>
   <section class="card" id="briefing"><h2>Daily briefing</h2><p class="note">Loading…</p></section>
+  <section class="card" id="guard" hidden><h2>Position guard</h2></section>
   <div class="grid g2">
     <section class="card" id="market"><h2>Market</h2><p class="note">Loading…</p></section>
     <section class="card" id="mine"><h2>Your coins</h2><p class="note">Loading…</p></section>
@@ -100,6 +104,8 @@ footer{color:var(--txt3);font-size:12px;margin-top:22px}
 import config from './pt.config.js';
 import model from './model/model.js';
 import { bands, touchProb, planOdds, isExtrapolated, HORIZONS } from './engine/forecast.js';
+import { readPosition, isAddress } from './engine/aave4.js';
+import { report as positionReport } from './engine/position.js';
 
 const $ = id => document.getElementById(id);
 const h = (tag, attrs = {}, ...kids) => { const e = document.createElement(tag); for (const [k, v] of Object.entries(attrs)) { if (v === null || v === undefined || v === false) continue; if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else if (k === 'html') e.innerHTML = v; else e.setAttribute(k, v); } for (const c of kids.flat()) if (c !== null && c !== undefined && c !== false) e.append(c.nodeType ? c : document.createTextNode(String(c))); return e; };
@@ -215,9 +221,11 @@ function renderMarket() {
 }
 
 /* ───────── range bar ───────── */
-function rangeBar(r, k) {
+// mark (optional) = { level, label }: a price drawn on the bar as a labelled tick (the position guard's liquidation line)
+function rangeBar(r, k, mark) {
   const b = r.bands[k]; if (!b) return h('p', { class: 'note' }, 'no range (needs 90 days of history)');
-  const W = 520, H = 40, lo = Math.log(Math.min(b.p05, r.price) * 0.985), hi = Math.log(Math.max(b.p95, r.price) * 1.015), x = v => 6 + (W - 12) * (Math.log(v) - lo) / (hi - lo), Y = 8, Hb = 12;
+  const mk = mark && mark.level > 0 ? mark : null, W = 520, H = mk ? 54 : 40, Y = mk ? 22 : 8, Hb = 12;
+  const lo = Math.log(Math.min(b.p05, r.price, mk ? mk.level : Infinity) * 0.985), hi = Math.log(Math.max(b.p95, r.price, mk ? mk.level : 0) * 1.015), x = v => 6 + (W - 12) * (Math.log(v) - lo) / (hi - lo);
   // outer 80% segments: 4px rounded on the outside end only, square where they meet the 50% band (2px surface gap)
   const segL = (a, c) => s('path', { d: `M${x(a) + 4},${Y} H${x(c)} V${Y + Hb} H${x(a) + 4} Q${x(a)},${Y + Hb} ${x(a)},${Y + Hb - 4} V${Y + 4} Q${x(a)},${Y} ${x(a) + 4},${Y} Z`, fill: 'var(--band80)' });
   const segR = (a, c) => s('path', { d: `M${x(a)},${Y} H${x(c) - 4} Q${x(c)},${Y} ${x(c)},${Y + 4} V${Y + Hb - 4} Q${x(c)},${Y + Hb} ${x(c) - 4},${Y + Hb} H${x(a)} Z`, fill: 'var(--band80)' });
@@ -225,8 +233,10 @@ function rangeBar(r, k) {
     segL(b.p10, b.p25), s('rect', { x: x(b.p25) + 2, y: Y, width: Math.max(0, x(b.p75) - x(b.p25) - 4), height: Hb, fill: 'var(--band50)' }), segR(b.p75, b.p90),
     s('line', { x1: x(b.p50), x2: x(b.p50), y1: Y - 3, y2: Y + Hb + 3, stroke: 'var(--txt)', 'stroke-width': 2 }),
     s('circle', { cx: x(r.price), cy: Y + Hb / 2, r: 5, fill: 'var(--txt)', stroke: 'var(--card)', 'stroke-width': 2 }),
+    mk ? s('line', { x1: x(mk.level), x2: x(mk.level), y1: Y - 7, y2: Y + Hb + 7, stroke: 'var(--critical)', 'stroke-width': 2 }) : null,
+    mk ? s('text', { x: x(mk.level), y: 10, 'text-anchor': x(mk.level) > W * 0.6 ? 'end' : 'start', style: 'fill:var(--txt)' }, `${mk.label} ${fp(mk.level)}`) : null,
     s('text', { x: x(b.p10), y: H - 4, 'text-anchor': 'start' }, fp(b.p10)), s('text', { x: x(b.p90), y: H - 4, 'text-anchor': 'end' }, fp(b.p90)));
-  return hover(g, `${r.sym} — close ${k} days from now`, [['95% of the time below', fp(b.p95)], ['90%', fp(b.p90)], ['75%', fp(b.p75)], ['Median', fp(b.p50)], ['25%', fp(b.p25)], ['10%', fp(b.p10)], ['5% of the time below', fp(b.p05)], ['Now', fp(r.price)]]);
+  return hover(g, `${r.sym} — close ${k} days from now`, [['95% of the time below', fp(b.p95)], ['90%', fp(b.p90)], ['75%', fp(b.p75)], ['Median', fp(b.p50)], ['25%', fp(b.p25)], ['10%', fp(b.p10)], ['5% of the time below', fp(b.p05)], ['Now', fp(r.price)], ...(mk ? [[mk.label, fp(mk.level)]] : [])]);
 }
 const quint = q => h('span', { class: 'q', title: q ? `fifth ${q} of 5 (5 = best)` : 'not ranked' }, ...[1, 2, 3, 4, 5].map(i => h('i', { class: q && i <= q ? 'on' : '' })));
 const rankText = r => (r.rank ? `#${r.rank} of ${board.rows.length} · ${r.tier}` : 'outside today’s universe');
@@ -368,13 +378,15 @@ function renderBriefing() {
   if (!syms.length) { $('briefing').replaceChildren(h('h2', {}, 'Daily briefing'), h('p', { class: 'note' }, 'No briefing yet — the scan has not produced signals.')); return; }
   const changed = syms.filter(sym => sigs[sym].changedToday);
   const cards = syms.map(sym => { const s = sigs[sym], rec = s.record, chg = s.sincePrice > 0 ? (s.price / s.sincePrice - 1) * 100 : null;
-    const why = s.mode === 'trend' ? `Market trend ${s.trend}/3 — the gate is ON.` : s.mode === 'capitulation' ? `Capitulation tranche bought ${s.cap.since} at ${fp(s.cap.entry)} (gate still OFF).` : s.exit ? `Capitulation tranche closed today (${s.exit}).` : `Market trend ${s.trend}/3 — the gate is OFF.`;
+    const flush = s.cap && s.cap.why === 'flush', be = s.mode === 'capitulation' && rec && rec.capitulation && rec.capitulation.byEntry ? rec.capitulation.byEntry[flush ? 'flush' : 'rsi'] : null;
+    const why = s.mode === 'trend' ? `Market trend ${s.trend}/3 — the gate is ON.` : s.mode === 'capitulation' ? `Half-size capitulation buy of ${s.cap.since} at ${fp(s.cap.entry)}, on ${flush ? 'a flush day (a deep drop that closed in the upper half of its range)' : 'the RSI turn'}; the gate is still OFF.` : s.exit ? `Capitulation tranche closed today (${s.exit}).` : `Market trend ${s.trend}/3 — the gate is OFF.`;
     return h('div', { class: 'sig' + (s.changedToday ? ' chg' : '') },
       h('div', { class: 'h' }, h('span', {}, h('b', {}, sym), ' ', h('span', { class: 'mono' }, fp(s.price))),
         h('span', { class: 'act ' + actClass(s.action) }, h('i', { 'aria-hidden': 'true' }), s.action, ' · ', Math.round(s.exposure * 100) + '%')),
       h('div', { class: 'note', style: 'margin-top:4px' }, why, ' ', s.changedToday ? h('b', {}, 'Changed at this close.') : `Since ${s.since} at ${fp(s.sincePrice)} (${sg(chg)}).`),
       signalChart(sym, s),
       h('ul', {}, ...s.next.map(n => h('li', {}, h('b', {}, n.to > s.exposure ? (s.exposure === 0 ? 'BUY ' : 'ADD ') + Math.round(n.to * 100) + '%' : (n.to === 0 ? 'SELL all' : 'TRIM')), ' when ' + n.when))),
+      be && be.n ? h('div', { class: 'note', style: 'margin-top:6px' }, `Past ${flush ? 'flush-day' : 'RSI-turn'} buys on ${sym} since ${rec.all ? rec.all.from.slice(0, 4) : 'the start'}: ${be.n}, of which ${Math.round(be.hit * be.n)} ended higher; median result ${sg(be.medianPct)}. At its worst before the exit the price was a median ${sg(be.medianDipPct)} against the entry. Half size, no borrowing — the stop is a daily close, not a wick.`) : null,
       rec && rec.all ? h('div', { class: 'note', style: 'margin-top:6px' }, `This rule on ${sym} since ${rec.all.from.slice(0, 4)}: ${sg(rec.all.cagrPct, 0)}/yr, worst drop ${sg(rec.all.maxDrawdownPct, 0)} — holding: ${sg(rec.all.holdCagrPct, 0)}/yr, ${sg(rec.all.holdMaxDrawdownPct, 0)}. In the market ${pc(rec.all.exposure)} of days, ~${Math.round(rec.all.changesPerYear)} changes a year.`) : null); });
   const m = board.market;
   // share of big rallies caught / big falls taken, straight from the model (range across the briefed coins)
@@ -387,10 +399,104 @@ function renderBriefing() {
     h('div', { class: 'brief' }, cards));
 }
 
+/* ───────── position guard ─────────
+   One wallet's lending position, read straight from the chain in this browser (engine/aave4.js: public eth_call
+   requests, nothing signed) and worked out by engine/position.js. The address is typed here, kept in this
+   browser's storage and sent to the RPC endpoints in pt.config.js → position.rpc — nowhere else. */
+const G = config.position || null, WKEY = 'pt.guard.wallet';
+let wallet = ''; try { wallet = localStorage.getItem(WKEY) || ''; } catch { /* storage blocked: the address lasts for this page view only */ }
+const setWallet = v => { wallet = v; try { if (v) localStorage.setItem(WKEY, v); else localStorage.removeItem(WKEY); } catch { /* same */ } guard = { pos: null, err: null, busy: false }; renderGuard(); if (v) loadGuard(); };
+let guard = { pos: null, err: null, busy: false };
+const usd = v => (v < 0 ? '−$' : '$') + Math.round(Math.abs(v)).toLocaleString('en-US');
+const qty = v => (v >= 1000 ? v.toLocaleString('en-US', { maximumFractionDigits: 0 }) : v >= 10 ? v.toFixed(2) : v.toFixed(3));
+async function loadGuard() {
+  if (!G || !isAddress(wallet) || guard.busy) return;
+  guard.busy = true; const asked = wallet;
+  try { const pos = await readPosition({ rpc: G.rpc, spoke: G.spoke, wallet, coins: G.coins }); if (asked === wallet) guard = { pos, err: null, busy: false }; }
+  catch (e) { if (asked === wallet) guard = { pos: guard.pos, err: String(e && e.message || e), busy: false }; }
+  guard.busy = false; renderGuard();
+}
+function renderGuard() {
+  const el = $('guard'), bn = $('guardBanner'); if (!G) { el.hidden = true; bn.replaceChildren(); return; }
+  el.hidden = false;
+  const head = (...right) => h('div', { class: 'gh' }, h('h2', {}, 'Position guard — ' + G.market), h('span', { class: 'note' }, ...right));
+  if (!isAddress(wallet)) {
+    const inp = h('input', { class: 'addr', type: 'text', placeholder: '0x… wallet address', 'aria-label': 'wallet address', autocomplete: 'off', spellcheck: 'false' }), msg = h('span', { class: 'note' });
+    const go = () => { const v = inp.value.trim(); if (isAddress(v)) setWallet(v); else msg.textContent = 'That is not a wallet address (0x followed by 40 characters).'; };
+    inp.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+    bn.replaceChildren();
+    el.replaceChildren(head(), h('p', { class: 'note' }, 'Watch a borrowing position on this lending market: its health factor, the liquidation line, how often a line that far away has traded, what a liquidation would take and what moves the line. Read-only — nothing is signed and no wallet is connected.'),
+      h('div', { class: 'row' }, inp, h('button', { onclick: go }, 'Watch'), msg),
+      h('p', { class: 'note muted' }, 'The address is kept in this browser only and is sent to the public Avalanche RPC to read the position — not to PrecisionTimer, and it is never written to the repository.'));
+    return;
+  }
+  const short = wallet.slice(0, 6) + '…' + wallet.slice(-4), forget = h('button', { onclick: () => setWallet(''), title: 'Remove the address from this browser' }, 'Forget');
+  const P = guard.pos;
+  if (!P) { bn.replaceChildren(); el.replaceChildren(head(short, ' ', forget), h('p', { class: 'note' }, guard.err ? `Could not read the position: ${guard.err}. Trying again every ${G.refreshSeconds} seconds.` : 'Reading the position from the chain…')); return; }
+  const R = positionReport(P, { targets: G.targets }), legOf = c => P.legs.find(l => l.sym === c), main = R.main;
+  const age = h('span', {}, `block ${P.block.toLocaleString('en-US')} · read ${ago(new Date(P.at).toISOString())}`);
+  const byValue = (a, b) => b.amount * b.price - a.amount * a.price;
+  const holdings = P.legs.slice().sort(byValue).map(l => `${qty(l.amount)} ${l.sym}`).join(' · ') || 'none', owed = P.debts.slice().sort(byValue).filter(d => d.value >= 1).map(d => `${Math.round(d.amount).toLocaleString('en-US')} ${d.token}`).join(' · ') || 'none';
+  if (!(P.debt > 0)) { bn.replaceChildren(); el.replaceChildren(head(short, ' ', forget), h('p', { class: 'note' }, `No debt on this market — nothing can be liquidated. Supplied: ${[...P.legs, ...P.idle].map(l => `${qty(l.amount)} ${l.sym}`).join(' · ') || 'nothing'}. `, age)); return; }
+  // the legs must add up to the market's own health factor; if they do not, show the market's number and no lines
+  if (!(P.check.diff < 0.002)) { bn.replaceChildren(); el.replaceChildren(head(short, ' ', forget),
+    h('div', { class: 'hero' }, h('span', { class: 'big' }, Number.isFinite(P.chain.hf) ? P.chain.hf.toFixed(3) : '—'), h('span', { class: 'lbl' }, 'health factor, as the market reports it')),
+    h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'The parts do not add up to that number. '), `Collateral and debt read from the chain give ${P.check.hf.toFixed(3)}, so no liquidation line is drawn. Check the position on the lending market's own page.`)), h('p', { class: 'note' }, age)); return; }
+  // odds a level trades: the coin's own measured table (engine/forecast.js), from the oracle price, with the board's volatility
+  const odds = (coin, level, k) => { const r = board && rowOf(coin), l = legOf(coin); return r && l && r.sigma > 0 && level > 0 ? touchProb(model, l.price, level, r.sigma, k) : null; };
+  const far = (coin, level) => { const r = board && rowOf(coin), l = legOf(coin); return !!(r && l && r.sigma > 0 && level > 0 && isExtrapolated(l.price, level, r.sigma)); };
+  const po = (coin, level, k) => { const v = odds(coin, level, k); return v === null ? '—' : (v < 0.005 ? '<1%' : pc(v)) + (far(coin, level) ? '*' : ''); };
+  const L0 = R.lines[0], reach = L0 && L0.drop !== null, c0 = reach ? L0.moving[0] : null, o7 = reach ? odds(c0, L0.prices[c0], 7) : null;
+  const st = R.hf < 1 ? 'critical' : !reach ? 'good' : o7 === null ? 'warning' : o7 >= G.status.critical ? 'critical' : o7 >= G.status.serious ? 'serious' : o7 >= G.status.warning ? 'warning' : 'good';
+  const chipText = R.hf < 1 ? 'under 1.00 — can be liquidated now' : !reach ? 'no liquidation line within reach' : `line ${pc(L0.drop, 1)} away${o7 === null ? '' : ` · trades within 7 days ${pc(o7)} of the time`}`;
+  const two = (a, b) => h('td', {}, a, b ? h('div', { class: 'sub' }, b) : null);
+  const lineName = L => (L.moving.length > 1 ? 'All fall together' : `${L.moving[0]} alone`);
+  const priceCell = px => h('td', {}, ...R.coins.filter(c => c in px).flatMap((c, k) => [k ? h('br') : null, `${c} ${fp(px[c])}`]));
+  const lineRows = [h('tr', {}, h('td', {}, 'Now'), priceCell(Object.fromEntries(R.coins.map(c => [c, legOf(c).price]))), h('td', {}, ''), h('td', {}, ''), h('td', {}, '')),
+    ...R.lines.map(L => h('tr', {}, h('td', {}, lineName(L)), L.drop === null ? h('td', {}, 'cannot be reached') : priceCell(L.prices),
+      h('td', {}, L.drop === null ? '—' : '−' + pc(L.drop, 1)), h('td', {}, L.drop === null ? '—' : po(L.moving[0], L.prices[L.moving[0]], 7)), h('td', {}, L.drop === null ? '—' : po(L.moving[0], L.prices[L.moving[0]], 30))))];
+  const hitRows = R.atLine.map(x => h('tr', {}, two(`${qty(x.amount)} ${x.sym}`, x.all ? 'all of it' : null), h('td', {}, usd(x.repaid)), two(usd(x.penalty), pc(x.bonus - 1, 2) + ' of the debt repaid'), h('td', {}, Number.isFinite(x.hfAfter) ? x.hfAfter.toFixed(2) : '—')));
+  const tgtRows = R.targets.map(t => { const lv = t.line && t.line.drop !== null && main ? t.line.prices[main] : null;
+    return h('tr', {}, h('td', {}, t.hf.toFixed(2)), h('td', {}, usd(t.repay)), t.sell ? two(`${qty(t.sell.amount)} ${t.sell.sym}`, usd(t.sell.value)) : h('td', {}, 'not enough'),
+      lv === null ? h('td', {}, 'none') : two(fp(lv), '−' + pc(t.line.drop, 1)), h('td', {}, lv === null ? '—' : po(main, lv, 30))); });
+  const row = main && board ? rowOf(main) : null, sig = main && board && board.signals ? board.signals[main] : null, lineMain = reach && main in L0.prices ? L0.prices[main] : null;
+  const contrast = [];
+  if (R.leverage) contrast.push(`This position is ${R.leverage.toFixed(1)}× long: each 1% the collateral falls takes about ${R.leverage.toFixed(1)}% off your equity.`);
+  if (sig) contrast.push(` The timer's ${main} signal is ${sig.action} — ${Math.round(sig.exposure * 100)}% of an allocation, with no borrowing${board.market.gate === 'OFF' ? '; the exposure gate is OFF' : ''}.`);
+  if (sig && sig.cap && lineMain !== null) contrast.push(sig.cap.stop < lineMain ? ` Its stop is a daily close below ${fp(sig.cap.stop)} — under this position's line (${fp(lineMain)}), so the position is liquidated before that stop is reached.` : ` Its stop is a daily close below ${fp(sig.cap.stop)}, above this position's line (${fp(lineMain)}).`);
+  bn.replaceChildren(...(st === 'critical' || st === 'serious' ? [h('div', { class: 'alert ' + (st === 'critical' ? 'critical' : 'warning') }, h('span', {}, st === 'critical' ? '✕' : '!'), h('span', {}, h('b', {}, `Position guard: health factor ${R.hf.toFixed(3)}. `),
+    R.hf < 1 ? 'Under 1.00 — it can be liquidated now.' : `The liquidation line is ${pc(L0.drop, 1)} away${lineMain !== null ? ` (${main} ${fp(lineMain)})` : ''}${o7 === null ? '' : `; a line that close has traded within 7 days ${pc(o7)} of the time`}. `, h('a', { href: '#guard' }, 'Details ↓')))] : []));
+  const table = (heads, rows) => h('div', { class: 'scroll' }, h('table', { class: 'gt' }, h('thead', {}, h('tr', {}, ...heads.map(t => h('th', {}, t)))), h('tbody', {}, rows)));
+  el.replaceChildren(...[head(short, ' ', forget),
+    h('div', { class: 'hero' }, h('span', { class: 'big' }, R.hf.toFixed(3)), h('span', { class: 'lbl' }, 'health factor · liquidation under 1.00'), h('span', { class: 'chip st-' + st, style: 'white-space:normal' }, h('span', { class: 'dot' }), chipText)),
+    guard.err ? h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Not refreshed. '), `The last read failed (${guard.err}); these numbers are from ${ago(new Date(P.at).toISOString())}.`)) : null,
+    h('div', { class: 'kv' },
+      h('div', { class: 'tile' }, h('div', { class: 'v' }, usd(R.collateral)), h('div', { class: 'l' }, 'collateral'), h('div', { class: 's' }, holdings)),
+      h('div', { class: 'tile' }, h('div', { class: 'v' }, usd(R.debt)), h('div', { class: 'l' }, 'debt'), h('div', { class: 's' }, owed)),
+      h('div', { class: 'tile' }, h('div', { class: 'v' }, usd(R.net)), h('div', { class: 'l' }, 'yours'), h('div', { class: 's' }, 'collateral − debt')),
+      h('div', { class: 'tile' }, h('div', { class: 'v' }, R.leverage ? R.leverage.toFixed(1) + '×' : '—'), h('div', { class: 'l' }, 'leverage'), h('div', { class: 's' }, `${pc(R.avgCf)} of the collateral counts`))),
+    R.lines.length ? h('h3', { style: 'margin-top:14px' }, 'Liquidation line — and how often a line that far away has traded') : h('p', { class: 'note', style: 'margin-top:10px' }, 'None of the collateral is a market coin on the board, so no price line is drawn.'),
+    R.lines.length ? table(['If', 'Line', 'Away', 'Within 7 days', '30 days'], lineRows) : null,
+    row && lineMain !== null ? h('div', { class: 'gbar' }, h('div', { class: 'rb-l' }, h('span', {}, `${main}, next 7 days — 80% range (bright: 50%)`), h('span', {}, 'median ' + fp(row.bands[7]?.p50))), rangeBar(row, 7, { level: lineMain, label: 'liquidation' })) : null,
+    hitRows.length ? h('h3', { style: 'margin-top:14px' }, 'If the line is hit — one liquidation') : null,
+    hitRows.length ? table(['Collateral taken', 'Debt repaid', 'Cost to you', 'Health factor after'], hitRows) : null,
+    tgtRows.length ? h('h3', { style: 'margin-top:14px' }, 'To move the line') : null,
+    tgtRows.length ? table(['Health factor', 'Repay', `or sell ${main || 'collateral'} and repay`, `${main || ''} line`.trim(), 'Within 30 days'], tgtRows) : null,
+    contrast.length ? h('p', { class: 'note', style: 'margin-top:12px' }, ...contrast) : null,
+    h('p', { class: 'note muted', style: 'margin-top:8px' }, `Health factor = Σ (collateral × price × the share that counts) ÷ debt; the market's own figure is ${P.chain.hf.toFixed(4)}. Prices are the lending market's oracle prices, which can sit a fraction of a percent from exchange prices. `,
+      `A liquidation repays the debt that brings the health factor back to ${P.liq.targetHf}; when a position has more than one collateral, the liquidator picks which to take. Odds are how often a level that far away, for a coin this volatile, has traded within the period${model.fittedFrom ? ` since ${model.fittedFrom.slice(0, 4)}` : ''} — ${c0 || 'the main coin'}'s for the first line; * = further than anything measured. "Together" means every market coin falls by the same share; selling counts no swap cost. `, age, '.')].filter(Boolean));
+}
+function startGuard() {
+  if (!G) return; renderGuard(); loadGuard();
+  setInterval(() => { if (document.visibilityState === 'visible') loadGuard(); }, Math.max(20, G.refreshSeconds || 60) * 1e3);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') loadGuard(); });
+}
+
 function render() {
-  renderHead(); renderBriefing(); renderMarket(); renderMine(); renderDetail(); renderBoard(); renderEvents(); renderScore();
+  renderHead(); renderBriefing(); renderGuard(); renderMarket(); renderMine(); renderDetail(); renderBoard(); renderEvents(); renderScore();
   $('foot').textContent = `PrecisionTimer ${board.version} · decisions use closed daily candles only; live prices are for distance and display · data: ${board.source || 'Binance spot'} · not financial advice`;
 }
+startGuard();
 load().catch(e => { $('banners').replaceChildren(h('div', { class: 'alert critical' }, h('span', {}, '✕'), h('span', {}, h('b', {}, 'Page error. '), String(e && e.message || e)))); });
 setInterval(() => load().catch(() => {}), 5 * 60e3);
 // and once right after each daily close, when the signals can change
