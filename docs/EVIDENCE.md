@@ -290,3 +290,83 @@ sold a day late, the exit of 8 Nov 2022 cost 21% (SOL 42%). Between 2 and 12 hou
 few days, and whether the hour fell before or after the bounce; at 24 and 48 hours the cost shows in both periods.
 
 In practice: a BUY loses nothing measurable by waiting a few hours; a SELL is the one to act on the same evening.
+
+## 10. v14 — the flush day (3 Dec 2026)
+
+On 3 Dec BTC traded 13.7% under the previous close (a new low for the year, $50,855) and closed near the bottom of the day's
+range, 23% of the way up, RSI 18. ETH traded 10.1% under the previous close ($1,480, also a new low for the year) and closed
+70% of the way back up, at $1,614, RSI 26. v13 said STAY OUT for both. While the gate is OFF its only entry is the turn —
+RSI back over 30 with a close above the prior day's high — and after that close it needed BTC above $59,640 or ETH above
+$1,671 the next day. The question: is there a better entry for the half-size buy, or a second one?
+
+Sixteen other entries, then a grid of 28 flush thresholds, were tested on BTC and ETH in the research harness (decided at
+the close, executed at the next open, 0.10% cost, 2017-21 against 2022-26), and the survivor again in the engine universe
+from mid-2020. The exits were left alone.
+
+| Entry tested | What happened |
+|---|---|
+| **A flush day as a second entry**: a low at least X% under the prior close and a close in the upper half of the day's range, with the coin 15%+ under its 200-day EMA and the gate OFF | ETH: X = 8, 9, 10 and 11% were all better than the turn alone in 2017-21, 2022-23 and 2024-25, with no period worse, and the same in the engine universe. X = 12% and more: mixed (two periods better, two worse). X = 6%: better on ETH, worse on BTC. BTC has had two such days since 2017, three days apart in March 2020 (one trade), so BTC is unchanged either way. **Adopted at 10%** (`signal.capitulation.flush`). |
+| The same day, but closing in the top 40% or the top third of its range | Fewer trades and lower returns than the upper half. Rejected. |
+| A flush day *instead of* the turn | Worse than the turn in both periods, and nothing bought in 2026: it misses the bottoms that come without a flush (Dec 2018, Nov 2025, Feb and Jun 2026). Rejected. |
+| Volume climax: 2, 2.5 or 3 times the 30-day average volume on a down day with RSI at 35 or lower, alone or as a second entry | 10 to 14 winners in 23 to 43 trades, median −4%. Rejected. |
+| Buying the oversold reading itself: RSI at or under 20, 22 or 25 | 4 winners in 19 trades, 10 in 30, 13 in 48. Rejected: oversold is not turned. |
+
+What the adopted rule did (CAGR / worst drawdown):
+
+| | turn + flush (v14) | turn only (v13) |
+|---|---|---|
+| ETH, research harness, 2017-21 | +143% / −56% | +131% / −56% |
+| ETH, research harness, 2022-26 | +44% / −42% | +39% / −47% |
+| ETH, research harness, 2022-23 · 2024-25 · 2026 | +49% · +48% · +19% | +46% · +37% · +19% |
+| ETH, engine universe, mid-2020→ (the model's figure) | +115% / −42% | +109% / −47% |
+| ETH, engine universe, 2022-23 · 2024-25 | +54% · +56% | +51% · +45% |
+| BTC, both universes | unchanged | |
+
+Across the eight research coins, days like that — a low 10%+ under the prior close, 15%+ under the 200-day EMA, gate OFF,
+RSI at 40 or lower — that closed in the upper half of their range: 85 coin-days on 36 dates, 28 separate episodes. Fourteen
+days later the median episode was +5.9% and 68% were higher; for the 64 episodes that closed in the lower half it was −1.0%
+and 44%. After 30 days the upper-half episodes were higher exactly half the time (median +0.9%; lower half 38%, −3.2%).
+A flush day that closes strong has usually been followed by a bounce. It has not marked the low.
+
+What this is not:
+
+- **Thin, and found on the day it fires.** Twelve closed flush entries on ETH since 2017 (six since mid-2020), seven winners,
+  median +5.9%; five were stopped out, at −10% to −18%. The idea came from looking at 3 Dec, the rule buys on 3 Dec, and
+  ETH cleared the 10% line that day by 0.15 of a point — so 3 Dec is not a test of it. The evidence is the earlier dozen and
+  the fact that 8, 9 and 11% tell the same story.
+- **Lower first, most times.** In nine of the twelve (four of the seven winners) ETH traded at least 7% under the entry close
+  before the trade ended; in eleven, at least 5%. The tranche can sit through that because it is half size, unborrowed, and
+  stopped only by a daily close under the flush day's low. A borrowed position cannot: its liquidation line is hit by the
+  price, not by the close, and can sit above that stop (section 11).
+- **Not signalled live on 3 Dec.** v13 was running; the log recorded STAY OUT for ETH at that close. The BUY that v14 shows
+  for 3 Dec is the new rule replayed.
+
+`model/REPORT.md` section 3b re-measures it at every calibration — by entry, next to the same signal without the flush.
+
+## 11. The position guard (3 Dec 2026)
+
+Every figure above is for an unborrowed allocation that acts once a day. A borrowed position has a second line, and that
+one does not wait for the close. The guard puts that line on the page: it reads one wallet's position on a lending market
+(Aave v4 on Avalanche — `pt.config.js → position`) from the chain, in the browser, and works out four things.
+
+| Shown | How |
+|---|---|
+| Health factor | Read from the market (`getUserAccountData`) and rebuilt from its parts: Σ collateral × oracle price × collateral factor ÷ debt. The two must agree to 0.2% or the panel shows only the market's figure and draws no line. |
+| Liquidation line | The fall that takes the health factor to 1: (Σ counted collateral − debt) ÷ counted collateral of the coins that fall. Shown for every market coin falling by the same share, and for each alone. |
+| Odds the line trades | The board's measured touch tables (section 4), from the oracle price to the line, with the coin's own daily volatility — the largest collateral's for the first line. |
+| One liquidation | The market's own rules (`LiquidationLogic.sol`, verified source): the bonus runs from 1 + (max bonus − 1) × 0.9 at a health factor of 1 to the max bonus at 0.9; the debt repaid is debt × (target − health factor) ÷ (target − bonus × collateral factor), with the target at 1.24 today; the collateral taken is that times the bonus, or all of that collateral if it is not enough. All four settings are read from the chain. |
+| To move the line | New money: debt − counted collateral ÷ target. Selling a collateral to repay: (target × debt − counted collateral) ÷ (target − its collateral factor); swap cost not counted. |
+
+Checked: the rebuilt health factor matched the market's to eleven digits on a live position. The liquidation formulas were
+run on the state of a real liquidation on this market — the block's own oracle prices, the position one transaction
+earlier — and gave the debt repaid to the cent, the collateral taken to 0.000002 ETH and a health factor afterwards of
+1.2400. The twelve function selectors were checked against keccak-256 of their signatures. In a browser test the wallet
+address appeared in request bodies to the RPC endpoint only: never in a URL, and in nothing sent to any other host.
+
+Limits. "Together" means every market coin falls by the same share; smaller coins usually fall further than ETH, so
+with mixed collateral the real line is at that number or slightly above it. Oracle prices can sit a fraction of a percent
+from exchange prices. Interest moves the line up a little every day and is not projected. The odds are a coin's history at
+that distance and volatility, not a forecast of this week. And it is a page, not an alarm: it shows the line when it is
+open, reads the chain once a minute, and tells nobody anything when it is closed.
+
+Not built: a wallet connection or anything that signs; other markets or chains; an alert.
