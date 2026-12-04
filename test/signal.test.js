@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DAY, buildSeries } from '../engine/series.js';
-import { gatePath, gateConfirm, closeForRsi, exposurePath, actionOf, briefingFor } from '../engine/signal.js';
+import { gatePath, gateConfirm, closeForRsi, exposurePath, isFlush, actionOf, briefingFor } from '../engine/signal.js';
 import { rsi } from '../engine/indicators.js';
 import config from '../pt.config.js';
 import { makeMarket } from './helpers.js';
@@ -93,6 +93,77 @@ test('capitulation: stop at the 20-day low, and never looks ahead', () => {
   const stop = full[i].cap.stop; bars[i + 2][4] = stop * 0.95; bars[i + 2][3] = stop * 0.94;
   const p2 = exposurePath(buildSeries('X', bars), () => false, 210, C);
   assert.equal(p2[i + 2].x, 0); assert.equal(p2[i + 2].exit, 'stop');
+});
+
+// a coin that slides 1% a day (far under the 200d EMA, RSI pinned low), then has one day shaped by `day`:
+// low = prior close × (1 - drop), close = prior close × (1 + ret). The close is below the prior close, so RSI
+// does not cross back up that day — whatever buys here is the flush entry, not the turn.
+function slideThenDay({ at = 340, drop = 0.12, ret = -0.03 } = {}) {
+  const bars = [], t0 = Date.UTC(2024, 0, 1); let p = 100;
+  for (let d = 0; d < 400; d++) {
+    const o = p;
+    if (d === at) { p = o * (1 + ret); bars.push([t0 + d * DAY, o, o * 1.003, o * (1 - drop), p, 1000, 1000 * p]); continue; }
+    p = p * (1 + (d < 300 ? 0.001 : d < at ? -0.01 : 0.004));
+    bars.push([t0 + d * DAY, o, Math.max(o, p) * 1.003, Math.min(o, p) * 0.997, p, 1000, 1000 * p]);
+  }
+  return buildSeries('X', bars);
+}
+
+test('flush: a 10% intraday drop that closes in the upper half of its range buys the half tranche', () => {
+  const S = slideThenDay(), i = 340, F = C.flush;
+  assert.ok(F && F.drop === 0.10 && F.close === 0.5, 'the shipped rule is on');
+  assert.ok(isFlush(S, i, F) && !isFlush(S, i - 1, F) && !isFlush(S, i + 1, F));
+  assert.ok(!(S.rsi[i] > C.rsi && S.rsi[i - 1] <= C.rsi), 'RSI did not cross up that day: the turn entry is not what fires');
+  const path = exposurePath(S, () => false, 210, C);
+  assert.ok(path.slice(210, i).every(p => p.x === 0), 'nothing bought during the slide');
+  assert.equal(path[i].x, C.size); assert.equal(path[i].mode, 'capitulation'); assert.equal(path[i].cap.why, 'flush');
+  assert.equal(path[i].cap.entry, S.c[i]);
+  assert.equal(path[i].cap.stop, S.l[i], 'the stop is the flush day\'s own low');
+  // only far under the 200-day EMA, only while the gate is OFF, only for tranche coins, and only if switched on
+  assert.equal(exposurePath(slideThenDay({ at: 150 }), () => false, 100, C)[150].x, 0, 'not in an uptrend');
+  assert.equal(exposurePath(S, () => true, 210, C)[i].mode, 'trend');
+  assert.equal(exposurePath(S, () => false, 210, { ...C, coins: ['BTC'] })[i].x, 0);
+  assert.equal(exposurePath(S, () => false, 210, { ...C, flush: null })[i].x, 0, 'without the flush entry this day buys nothing');
+  const { flush, ...noKey } = C; assert.equal(exposurePath(S, () => false, 210, noKey)[i].x, 0, 'config without the key = the v13 rule');
+  // the turn entry still says so
+  const T = crashThenBounce(), tp = exposurePath(T, () => false, 210, C), ti = tp.findIndex(p => p && p.x > 0);
+  assert.equal(tp[ti].cap.why, 'rsi');
+});
+
+test('flush: not on a close in the lower half, not on a smaller drop, and never looks ahead', () => {
+  const low = slideThenDay({ drop: 0.12, ret: -0.09 });           // closes 0.24 of the way up its range
+  assert.ok(!isFlush(low, 340, C.flush)); assert.equal(exposurePath(low, () => false, 210, C)[340].x, 0);
+  const small = slideThenDay({ drop: 0.09, ret: -0.02 });         // the low is only 9% under the prior close
+  assert.ok(!isFlush(small, 340, C.flush)); assert.equal(exposurePath(small, () => false, 210, C)[340].x, 0);
+  // the two thresholds are the config's, not constants in the code
+  assert.ok(isFlush(small, 340, { drop: 0.08, close: 0.5 }) && isFlush(low, 340, { drop: 0.10, close: 0.2 }));
+  assert.ok(!isFlush(slideThenDay(), 340, null) && !isFlush(slideThenDay(), 0, C.flush));
+  // decisions up to any day are the same on history cut at that day
+  const S = slideThenDay(), full = exposurePath(S, () => false, 210, C);
+  for (const cut of [339, 340, 345, 370]) {
+    const bars = S.t.slice(0, cut + 1).map((t, j) => [t, S.o[j], S.h[j], S.l[j], S.c[j], S.v[j], S.qv[j]]);
+    const short = exposurePath(buildSeries('X', bars), () => false, 210, C);
+    for (let j = 210; j <= cut; j++) assert.equal(short[j].x, full[j].x, `day ${j}`);
+  }
+  // a close under the flush day's low afterwards is the stop
+  const bars = S.t.map((t, j) => [t, S.o[j], S.h[j], S.l[j], S.c[j], S.v[j], S.qv[j]]);
+  bars[343][4] = S.l[340] * 0.99; bars[343][3] = S.l[340] * 0.98;
+  const p2 = exposurePath(buildSeries('X', bars), () => false, 210, C);
+  assert.equal(p2[342].x, C.size); assert.equal(p2[343].x, 0); assert.equal(p2[343].exit, 'stop');
+});
+
+test('flush: the day before, the briefing names the low that would do it — and that is the low that did', () => {
+  const S = slideThenDay(), path = exposurePath(S, () => false, 210, C), i = 340;
+  const pre = briefingFor(S, path, i - 1, 'OFF', 0, C, config.regime);
+  const trig = pre.next.find(n => n.to === C.size && /trades down to/.test(n.when));
+  assert.ok(trig, 'the flush trigger is listed'); assert.match(trig.when, /10% under this close.*upper half/);
+  assert.ok(Math.abs(trig.level - S.c[i - 1] * 0.9) < 1e-9); assert.ok(S.l[i] <= trig.level);
+  const b = briefingFor(S, path, i, 'OFF', 0, C, config.regime);
+  assert.equal(b.action, 'BUY'); assert.equal(b.cap.why, 'flush');
+  assert.ok(b.next.some(n => n.to === 0 && Math.abs(n.level - S.l[i]) < 1e-9), 'the stop it names is that day\'s low');
+  // no flush line for a coin without the tranche, in an uptrend, or with the entry switched off
+  const none = (cfg, k = i - 1, s = S) => !briefingFor(s, exposurePath(s, () => false, 100, cfg), k, 'OFF', 0, cfg, config.regime).next.some(n => /trades down to/.test(n.when));
+  assert.ok(none({ ...C, coins: ['BTC'] })); assert.ok(none({ ...C, flush: null })); assert.ok(none(C, 250));
 });
 
 test('briefing: names the action, since when, and what would change it', () => {
