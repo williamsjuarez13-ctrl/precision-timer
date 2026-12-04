@@ -232,21 +232,31 @@ async function main() {
       const capTrades = []; let ci = null;
       for (let i = lo0; i < S.n; i++) { const p = path[i]; if (!p) continue;
         if (p.mode === 'capitulation' && ci === null) ci = i;
-        if (ci !== null && p.mode !== 'capitulation') { capTrades.push({ day: isoDay(S.t[ci]), entry: S.c[ci], exit: S.c[i], exitDay: isoDay(S.t[i]), how: p.mode === 'trend' ? 'gate ON (kept, now 100%)' : p.exit, retPct: rd((S.c[i] / S.c[ci] - 1) * 100, 1) }); ci = null; } }
+        if (ci !== null && p.mode !== 'capitulation') { let dip = S.c[ci]; for (let j = ci + 1; j <= i; j++) dip = Math.min(dip, S.l[j]);   // deepest low before the exit
+          capTrades.push({ day: isoDay(S.t[ci]), why: path[ci].cap.why || 'rsi', entry: S.c[ci], exit: S.c[i], exitDay: isoDay(S.t[i]), how: p.mode === 'trend' ? 'gate ON (kept, now 100%)' : p.exit, retPct: rd((S.c[i] / S.c[ci] - 1) * 100, 1), dipPct: rd((dip / S.c[ci] - 1) * 100, 1) }); ci = null; } }
       const after = { buy: [], sell: [] };
       for (let i = lo0 + 1; i + 30 < S.n; i++) { const a = xs[i - 1], b = xs[i]; if (a === 0 && b > 0) after.buy.push(S.c[i + 30] / S.c[i] - 1); if (a > 0 && b === 0) after.sell.push(S.c[i + 30] / S.c[i] - 1); }
       let noConfirm = null;
       if (gp1) { const x1 = exposurePath(S, gate1Of, lo0, config.signal.capitulation).map(p => (p ? p.x : 0)), slim = o => ({ cagrPct: o.cagrPct, maxDrawdownPct: o.maxDrawdownPct, changesPerYear: o.changesPerYear });
         noConfirm = { all: slim(sim(S, x1, lo0, hi)), test: splitI > lo0 ? slim(sim(S, x1, splitI, hi)) : null }; }
+      // the same rule without the flush entry of the tranche, for the coins that have a tranche
+      let noFlush = null; const CC = config.signal.capitulation;
+      if (CC.flush && CC.size > 0 && (!CC.coins || CC.coins.includes(sym))) { const x2 = exposurePath(S, gateOf, lo0, { ...CC, flush: null }).map(p => (p ? p.x : 0)), slim = o => ({ cagrPct: o.cagrPct, maxDrawdownPct: o.maxDrawdownPct, changesPerYear: o.changesPerYear });
+        noFlush = { all: slim(sim(S, x2, lo0, hi)), test: splitI > lo0 ? slim(sim(S, x2, splitI, hi)) : null }; }
+      // a handful of trades: a true median (the mean of the two middle values when the count is even), not quant()'s upper one
+      const mid = a => { const s = [...a].sort((p, q) => p - q), n = s.length; return n ? (n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2) : null; };
+      const capBy = why => { const a = capTrades.filter(x => x.why === why);
+        return { n: a.length, hit: a.length ? rd(a.filter(x => x.retPct > 0).length / a.length, 3) : null, medianPct: a.length ? rd(mid(a.map(x => x.retPct)), 1) : null, medianDipPct: a.length ? rd(mid(a.map(x => x.dipPct)), 1) : null }; };
       const piv = zigzag(S, lo0, sym === 'BTC' ? 0.25 : 0.30), up = [], dn = [];
       for (let k = 0; k + 1 < piv.length; k++) { const a = piv[k], b = piv[k + 1]; let g = 1; for (let i = a.i + 1; i <= b.i; i++) g *= 1 + xs[i - 1] * (S.c[i] / S.c[i - 1] - 1); (a.type === 'L' ? up : dn).push(Math.log(g) / Math.log(b.p / a.p)); }
       const med = a => (a.length ? quant([...a].sort((x, y) => x - y), 0.5) : null);
       signal.coins[sym] = {
         all: sim(S, xs, lo0, hi), test: splitI > lo0 ? sim(S, xs, splitI, hi) : null,
         v11: { all: sim(S, old, lo0, hi), test: splitI > lo0 ? sim(S, old, splitI, hi) : null },
-        noConfirm,
+        noConfirm, ...(noFlush ? { noFlush } : {}),
         capture: { rallies: up.length, rallyShare: rd(med(up), 3), falls: dn.length, fallShare: rd(med(dn), 3) },
-        capitulation: { n: capTrades.length, hit: capTrades.length ? rd(capTrades.filter(x => x.retPct > 0).length / capTrades.length, 3) : null, medianPct: capTrades.length ? rd(quant(capTrades.map(x => x.retPct).sort((a, b) => a - b), 0.5), 1) : null, recent: capTrades.slice(-6) },
+        capitulation: { n: capTrades.length, hit: capTrades.length ? rd(capTrades.filter(x => x.retPct > 0).length / capTrades.length, 3) : null, medianPct: capTrades.length ? rd(mid(capTrades.map(x => x.retPct)), 1) : null,
+          ...(capTrades.length ? { byEntry: { rsi: capBy('rsi'), flush: capBy('flush') } } : {}), recent: capTrades.slice(-6) },
         after30: { buy: dist(after.buy), sell: dist(after.sell) },
       };
     }
@@ -416,6 +426,12 @@ function report(m) {
     `| coin | period | signal CAGR / max DD | buy & hold CAGR / max DD | ${cd ? 'without the ' + G.confirmDays + '-close rule | ' : ''}plain gate, no tranche | in market | changes / yr | capitulation trades (hit) | rallies caught / falls taken (median share) |`, `|---|---|---|---|${cd ? '---|' : ''}---|---|---|---|---|`);
   for (const [sym, c] of Object.entries(m.signal.coins)) for (const e of ['all', 'test']) { const s = c[e], v = c.v11[e], nc = c.noConfirm && c.noConfirm[e]; if (!s) continue;
     L.push(`| ${sym} | ${e === 'test' ? 'since ' + m.split.slice(0, 4) : s.from.slice(0, 4) + '→'} | ${f(s.cagrPct, 0)}% / ${f(s.maxDrawdownPct, 0)}% | ${f(s.holdCagrPct, 0)}% / ${f(s.holdMaxDrawdownPct, 0)}% | ${cd ? (nc ? `${f(nc.cagrPct, 0)}% / ${f(nc.maxDrawdownPct, 0)}%` : '—') + ' | ' : ''}${f(v.cagrPct, 0)}% / ${f(v.maxDrawdownPct, 0)}% | ${pc(s.exposure)} | ${s.changesPerYear} | ${e === 'all' ? `${c.capitulation.n} (${pc(c.capitulation.hit)})` : ''} | ${e === 'all' && c.capture ? `${pc(c.capture.rallyShare)} of ${c.capture.rallies} / ${pc(c.capture.fallShare)} of ${c.capture.falls}` : ''} |`); }
+  { const CC = m.config.signal.capitulation, FL = CC.flush, rows = Object.entries(m.signal.coins).filter(([, c]) => c.capitulation && c.capitulation.byEntry);
+    if (rows.length) {
+      L.push('', `Half-size buy by entry — the turn (RSI back over ${CC.rsi} with a close above the prior day's high)${FL ? ` and the flush (a low ${Math.round(FL.drop * 100)}% or more under the prior close, closing in the ${FL.close === 0.5 ? 'upper half' : `top ${Math.round((1 - FL.close) * 100)}%`} of the day's range)` : ''}:`, '',
+        '| coin | entry | trades | winners | median result | median deepest dip before the exit | signal without the flush entry: CAGR / max DD, and since the split |', '|---|---|---|---|---|---|---|');
+      for (const [sym, c] of rows) for (const k of ['rsi', 'flush']) { const b = c.capitulation.byEntry[k]; if (k === 'flush' && !FL) continue;
+        L.push(`| ${sym} | ${k === 'rsi' ? 'turn' : 'flush'} | ${b.n} | ${b.n ? pc(b.hit) : '—'} | ${b.n ? f(b.medianPct, 1) + '%' : '—'} | ${b.n ? f(b.medianDipPct, 1) + '%' : '—'} | ${k === 'flush' && c.noFlush ? `${f(c.noFlush.all.cagrPct, 0)}% / ${f(c.noFlush.all.maxDrawdownPct, 0)}%, ${c.noFlush.test ? `${f(c.noFlush.test.cagrPct, 0)}% / ${f(c.noFlush.test.maxDrawdownPct, 0)}%` : '—'}` : ''} |`); } } }
   L.push('', `## 4. Ranges and touch probabilities — out-of-sample check: fitted before ${m.split}, scored after (tables: ${m.forecast.mode})`, '',
     '| horizon | 80% band held | 50% band held | closed below the 5% line | closed above the 95% line |', '|---|---|---|---|---|');
   for (const k of [7, 30]) L.push(`| ${k}d | ${pc(V.bands[k].in80)} | ${pc(V.bands[k].in50)} | ${pc(V.bands[k].below05)} | ${pc(V.bands[k].above95)} |`);
