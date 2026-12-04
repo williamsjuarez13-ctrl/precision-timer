@@ -4,7 +4,7 @@
 // changing those run the "PrecisionTimer calibrate" workflow (Actions tab) to re-measure the model.
 
 export default {
-  version: '13.0.0',
+  version: '14.0.0',
 
   // Where the hourly scan stores its output (board, ledger, scorecard). The page reads it from here.
   repo: 'williamsjuarez13-ctrl/precision-timer',
@@ -41,7 +41,11 @@ export default {
   signal: {
     // coins: where the tranche is used. Measured since 2020 it added to BTC and ETH and was neutral across
     // ten large coins on average, so it is on for those two only (model/REPORT.md, section 3b).
-    capitulation: { coins: ['BTC', 'ETH'], rsi: 30, below200: 0.15, size: 0.5, exitRsi: 65, exitWithin200: 0.10, maxDays: 90, stopLookback: 20 },
+    // flush: a second way into the tranche — a day whose low is at least `drop` under the prior close and that closes in
+    // the upper `close` of its range (0.5 = upper half). On ETH, drops of 8-11% all did better than the turn alone in
+    // every period in both universes; BTC almost never has such a day. Thin evidence: about a dozen cases since 2017
+    // (docs/EVIDENCE.md, section 10). Remove the `flush` entry to switch it off.
+    capitulation: { coins: ['BTC', 'ETH'], rsi: 30, below200: 0.15, size: 0.5, exitRsi: 65, exitWithin200: 0.10, maxDays: 90, stopLookback: 20, flush: { drop: 0.10, close: 0.5 } },
     coins: ['BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'LINK', 'AVAX'],   // briefed on the board (holdings are always added)
   },
 
@@ -57,6 +61,22 @@ export default {
   // The board shows how often a level that far away has been touched within 7 / 30 days, and the
   // scan alerts when the 30-day probability rises above alerts.touchProb30 or the level is crossed.
   watch: [],
+
+  // ── Position guard (a panel on the page; the scan never touches it) ────────────────────────────
+  // Reads one wallet's borrowing position straight from the chain in your browser — read-only, nothing is signed —
+  // and shows the health factor, the liquidation line, how often a line that far away has traded, what a
+  // liquidation would take and what moves the line (engine/aave4.js reads, engine/position.js does the sums).
+  // The wallet address is typed on the page and kept in that browser only. Do NOT put it in this file:
+  // this repository is public. Remove the whole `position` block to hide the panel.
+  position: {
+    market: 'Aave v4 · Avalanche',
+    spoke: '0x435272ceff93a1e657e8abfdf0a13e95900a3a56',          // the lending market's contract (public, the same for every user)
+    rpc: ['https://api.avax.network/ext/bc/C/rpc', 'https://avalanche-c-chain-rpc.publicnode.com'],   // public endpoints, tried in order
+    coins: { 'WETH.e': 'ETH', WAVAX: 'AVAX', 'BTC.b': 'BTC' },    // market token → board ticker; any other token is treated as a stablecoin (flat)
+    targets: [1.25, 1.5, 2],                                       // health factors the "to move the line" table is worked out for
+    status: { warning: 0.10, serious: 0.25, critical: 0.50 },      // colour of the panel: odds that the line trades within 7 days
+    refreshSeconds: 60,                                            // how often the open page re-reads the chain
+  },
 
   // ── Alerts (Telegram, optional — see README) ───────────────────────────────────────────────────
   alerts: {
