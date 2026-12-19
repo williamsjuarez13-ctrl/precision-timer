@@ -106,7 +106,7 @@ function scoreSet(lines) {
     const b = sc.filter(s => s.kind === 'bands' && s.horizon === k);
     // `days` = distinct maturity dates. Forecasts made on neighbouring days for correlated coins are
     // not independent: treat days / k as the number of separate periods actually observed.
-    out.bands[k] = { n: b.length, days: new Set(b.map(s => s.day)).size, in80: frac(b, 'in80'), in50: frac(b, 'in50'), below05: frac(b, 'below05'), above95: frac(b, 'above95') };
+    out.bands[k] = { n: b.length, days: new Set(b.map(s => s.day)).size, in80: frac(b, 'in80'), in50: frac(b, 'in50'), below05: frac(b, 'below05'), above95: frac(b, 'above95'), ...coverageOf(b, entries, k) };
     const rk = sc.filter(s => s.kind === 'rank' && s.k === k && s.quintiles[4] !== null && s.quintiles[0] !== null);
     out.rank[k] = { n: rk.length, topExcess: avg(rk.map(s => s.quintiles[4] - s.universe)), bottomExcess: avg(rk.map(s => s.quintiles[0] - s.universe)), spread: avg(rk.map(s => s.quintiles[4] - s.quintiles[0])), universe: avg(rk.map(s => s.universe)) };
   }
@@ -143,6 +143,35 @@ function scoreSet(lines) {
     out.signal = Object.fromEntries(Object.entries(acc).map(([k, s]) => [k, { days: s.days, holdPct: +((s.hold - 1) * 100).toFixed(2), signalPct: +((s.signal - 1) * 100).toFixed(2), changes: s.changes }]));
   }
   return out;
+}
+// What a set of matured range forecasts amounts to as a probability statement:
+//   coverage   for each quantile line, the share of closes that landed below it (nominal = the line's own number)
+//   width      average width of the 80% band, in % of the median
+//   downside   closes under the 10% line: how many, on how many separate days, and how far under
+//   samples    forecasts, separate maturity days, coins, and `periods` = days / horizon — forecasts made on neighbouring
+//              days, and for different coins on the same day, are not separate observations
+//   ci95       block bootstrap over maturity days (block = the horizon), so the interval respects that dependence
+//   insufficient   true while there are fewer than MIN_PERIODS separate periods: the figures are shown, and labelled
+export const MIN_PERIODS = 10;
+const QS = [['p05', 0.05], ['p10', 0.10], ['p25', 0.25], ['p50', 0.50], ['p75', 0.75], ['p90', 0.90], ['p95', 0.95]];
+function coverageOf(scores, entries, k) {
+  const rows = scores.map(s => ({ s, e: entries.get(s.ref) })).filter(x => x.e && x.e.q);
+  const days = [...new Set(scores.map(s => s.day))].sort(), periods = Math.floor(days.length / k);
+  const samples = { forecasts: scores.length, days: days.length, coins: new Set(scores.map(s => s.sym)).size, periods };
+  if (!rows.length) return { samples, insufficient: true, minPeriods: MIN_PERIODS };
+  const coverage = QS.map(([key, p]) => ({ nominal: p, observed: +(rows.filter(x => x.s.close < x.e.q[key]).length / rows.length).toFixed(3) }));
+  const width = +(rows.reduce((a, x) => a + (x.e.q.p90 - x.e.q.p10) / x.e.q.p50, 0) / rows.length * 100).toFixed(1);
+  const miss = rows.filter(x => x.s.close < x.e.q.p10).map(x => ({ day: x.s.day, pct: (x.s.close / x.e.q.p10 - 1) * 100 })).sort((a, b) => a.pct - b.pct);
+  const downside = { below10: +(miss.length / rows.length).toFixed(3), days: new Set(miss.map(m => m.day)).size, medianMissPct: miss.length ? +miss[Math.floor(miss.length / 2)].pct.toFixed(1) : null, worstMissPct: miss.length ? +miss[0].pct.toFixed(1) : null };
+  const ci = key => blockCI(days.map(d => { const a = scores.filter(s => s.day === d); return [a.filter(s => s[key]).length, a.length]; }), k);
+  return { coverage, width80Pct: width, downside, samples, ci95: { in80: ci('in80'), below05: ci('below05'), method: `block bootstrap over maturity days, block ${k} days` }, insufficient: periods < MIN_PERIODS, minPeriods: MIN_PERIODS };
+}
+// 95% interval of a share, resampling whole blocks of consecutive days (deterministic seed). → [lo, hi] or [null, null]
+function blockCI(byDay, block, reps = 400) {
+  const T = byDay.length; if (T < block * 2 || T < 4) return [null, null];
+  let seed = 12345; const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }, nb = Math.ceil(T / block), out = [];
+  for (let r = 0; r < reps; r++) { let s = 0, c = 0; for (let b = 0; b < nb; b++) { const a = Math.floor(rnd() * (T - block + 1)); for (let j = a; j < a + block; j++) { s += byDay[j][0]; c += byDay[j][1]; } } if (c) out.push(s / c); }
+  out.sort((a, b) => a - b); return out.length ? [+out[Math.floor(out.length * 0.025)].toFixed(3), +out[Math.floor(out.length * 0.975)].toFixed(3)] : [null, null];
 }
 const frac = (a, key) => (a.length ? +(a.filter(x => x[key]).length / a.length).toFixed(3) : null);
 const avg = a => (a.length ? +((a.reduce((x, y) => x + y, 0) / a.length) * 100).toFixed(3) : null);

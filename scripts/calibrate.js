@@ -339,13 +339,15 @@ async function main() {
       for (const r of idx) { hd[Math.min(NG - 1, Math.floor(-MN[h][r] / TOUCH_STEP))]++; hu[Math.min(NG - 1, Math.floor(MX[h][r] / TOUCH_STEP))]++; }
       const surv = hist => { const o = new Array(NG); let c = 0; for (let g = NG - 1; g >= 0; g--) { c += hist[g]; o[g] = rd(c / idx.length, 4); } return o; };
       out.dn[k] = surv(hd); out.up[k] = surv(hu);
-      const pT = new Float64Array(NS * NT), pS = new Float64Array(NS * NT), mz = new Float64Array(NS * NT), op = new Float64Array(NS * NT);
+      const pT = new Float64Array(NS * NT), pS = new Float64Array(NS * NT), mz = new Float64Array(NS * NT), zz = new Float64Array(NS * NT), op = new Float64Array(NS * NT);
       for (const r of idx) { const z = Z[h][r];
         for (let s = 0; s < NS; s++) { const ds = dnDay[r * NS + s];
           for (let t = 0; t < NT; t++) { const du = upDay[r * NT + t], c = s * NT + t;
-            if (ds <= k && ds <= du) pS[c]++; else if (du <= k) pT[c]++; else { op[c]++; mz[c] += z; } } } }
+            if (ds <= k && ds <= du) pS[c]++; else if (du <= k) pT[c]++; else { op[c]++; mz[c] += z; zz[c] += z * z; } } } }
       const grid = (arr, f) => Array.from({ length: NS }, (_, s) => Array.from({ length: NT }, (_, t) => f(arr, s * NT + t)));
-      out.plan[k] = { pT: grid(pT, (a, c) => rd(a[c] / idx.length, 4)), pS: grid(pS, (a, c) => rd(a[c] / idx.length, 4)), mz: grid(mz, (a, c) => rd(op[c] ? a[c] / op[c] : 0, 3)) };
+      // mz, vz: mean and variance of z among the plans still open at the time limit (for the arithmetic payoff of that outcome)
+      out.plan[k] = { pT: grid(pT, (a, c) => rd(a[c] / idx.length, 4)), pS: grid(pS, (a, c) => rd(a[c] / idx.length, 4)), mz: grid(mz, (a, c) => rd(op[c] ? a[c] / op[c] : 0, 3)),
+        vz: grid(zz, (a, c) => rd(op[c] ? Math.max(0, a[c] / op[c] - (mz[c] / op[c]) ** 2) : 0, 3)) };
     });
     return out;
   }

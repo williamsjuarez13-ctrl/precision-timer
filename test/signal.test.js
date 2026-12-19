@@ -6,7 +6,7 @@ import { rsi } from '../engine/indicators.js';
 import config from '../pt.config.js';
 import { makeMarket } from './helpers.js';
 
-const C = { ...config.signal.capitulation, coins: null };
+const C = { ...config.signal.capitulation, coins: null, minBars200: 0 };   // hand-built series of a few hundred bars: the minimum depth is tested in test/depth.test.js
 
 test('gate: 2/1 switches at 2 and 1; hysteresis keeps state in between; null until decisive', () => {
   const rd = a => a.map(t => ({ trend: t, full: 3 }));

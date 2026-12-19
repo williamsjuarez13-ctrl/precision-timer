@@ -37,6 +37,8 @@ export default {
                                    // row before the gate turns ON (1 = off). Exits are never delayed. Tested 3-7: all better than 1
                                    // since 2022 in both universes, no period worse (docs/EVIDENCE.md, section 8)
     washoutMedianRsi: 35,          // whole-market oversold flag
+    minBars200: 800,               // BTC's 200-day-EMA fact needs this many candles of BTC; fewer = unknown (a 200-day EMA still
+                                   // remembers its first value: 0.14% off at 500 candles on 18 Dec 2026 — engine/series.js)
     minBreadthMembers: 20,         // the breadth fact needs at least this many coins measured; fewer = unknown, not false
                                    // (and unknown, too, when coins that failed to load could have tipped it — engine/regime.js)
   },
@@ -49,7 +51,9 @@ export default {
     // the upper `close` of its range (0.5 = upper half). On ETH, drops of 8-11% all did better than the turn alone in
     // every period in both universes; BTC almost never has such a day. Thin evidence: about a dozen cases since 2017
     // (docs/EVIDENCE.md, section 10). Remove the `flush` entry to switch it off.
-    capitulation: { coins: ['BTC', 'ETH'], rsi: 30, below200: 0.15, size: 0.5, exitRsi: 65, exitWithin200: 0.10, maxDays: 90, stopLookback: 20, flush: { drop: 0.10, close: 0.5 } },
+    // minBars200: the coin needs this many candles before its distance from the 200-day EMA is used (entry and target exit);
+    // on fewer, those two conditions are not met and the board says so. The stop and the time limit always apply.
+    capitulation: { coins: ['BTC', 'ETH'], rsi: 30, below200: 0.15, size: 0.5, exitRsi: 65, exitWithin200: 0.10, maxDays: 90, stopLookback: 20, minBars200: 800, flush: { drop: 0.10, close: 0.5 } },
     coins: ['BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'LINK', 'AVAX'],   // briefed on the board (holdings are always added)
   },
 

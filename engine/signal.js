@@ -26,6 +26,7 @@
 // The same functions drive the backtest (scripts/calibrate.js) and the live board, so the record shown
 // next to a signal is the record of exactly this rule.
 import { rsi } from './indicators.js';
+import { e200Known } from './series.js';
 
 // One reading, one close. prev = { on, streak } after the previous close; x = { trend, full, above200 } for this one
 // (full = number of trend facts available that day: 3, or 2 before breadth existed; above200 = BTC closed above its
@@ -86,14 +87,19 @@ export function isFlush(S, i, F) {
 export function stepCoin(S, i, g, cap, C) {
   if (g === true) return { x: 1, mode: 'trend' };
   const capOn = C.size > 0 && (!C.coins || C.coins.includes(S.sym));
-  const r = S.rsi[i], rp = S.rsi[i - 1], e = S.e200[i], d = e > 0 ? S.c[i] / e - 1 : null;
+  // The two conditions that measure the coin against its 200-day EMA (deep enough under it to buy; back near it to
+  // sell) are only evaluated when the series has at least C.minBars200 candles (series.js): on a shallower history they are
+  // NOT MET — no purchase, no target exit — and the step says so (shallow). The stop and the time limit do not
+  // depend on the EMA and always apply.
+  const deep = e200Known(S, i, C.minBars200 ?? 0), shallow = capOn && !deep;
+  const r = S.rsi[i], rp = S.rsi[i - 1], e = S.e200[i], d = deep && e > 0 ? S.c[i] / e - 1 : null;
   if (!cap) {
     const turn = r !== null && rp !== null && rp <= C.rsi && r > C.rsi && S.c[i] > S.h[i - 1];
     if (capOn && d !== null && d <= -C.below200 && (turn || isFlush(S, i, C.flush))) {
       let lo = Infinity; for (let j = Math.max(0, i - C.stopLookback + 1); j <= i; j++) lo = Math.min(lo, S.l[j]);
       return { x: C.size, mode: 'capitulation', cap: { t: S.t[i], entry: S.c[i], stop: lo, why: turn ? 'rsi' : 'flush' } };
     }
-    return { x: 0, mode: 'cash' };
+    return shallow ? { x: 0, mode: 'cash', shallow: true } : { x: 0, mode: 'cash' };
   }
   // the time limit: the tranche is sold at the close C.maxDays days after its entry close (docs/EVIDENCE.md, section 12)
   const held = Math.round((S.t[i] - cap.t) / 864e5);
@@ -102,7 +108,7 @@ export function stepCoin(S, i, g, cap, C) {
   else if (r !== null && d !== null && r >= C.exitRsi && d >= -C.exitWithin200) exit = 'target';
   else if (held >= C.maxDays) exit = 'time';
   if (exit) return { x: 0, mode: 'cash', exit };
-  return { x: C.size, mode: 'capitulation', cap };
+  return shallow ? { x: C.size, mode: 'capitulation', cap, shallow: true } : { x: C.size, mode: 'capitulation', cap };
 }
 
 // Exposure path for one coin: stepCoin() applied to every close from `from`. S = buildSeries() result; gateOf(t) →

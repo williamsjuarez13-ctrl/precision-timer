@@ -27,7 +27,9 @@ export default async function handler(req, res) {
   }
 
   // Limit guard
-  const lim = Math.min(Math.max(parseInt(limit) || 100, 1), 500);
+  // 1,000 is the exchange's own maximum. It was 500 here: the engine asks for 1,000 daily candles of BTC and ETH because a
+  // 200-day average computed from 500 is measurably different (engine/series.js; pt.config.js minBars200).
+  const lim = Math.min(Math.max(parseInt(limit) || 100, 1), 1000);
 
   // Try multiple Binance endpoints for redundancy
   const endpoints = [

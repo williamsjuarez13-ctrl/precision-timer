@@ -14,10 +14,11 @@ import { fetchBoard } from '../engine/live.js';
 import { runScan, inputHashes } from '../scripts/scan.js';
 import config from '../pt.config.js';
 import model from '../model/model.js';
-import { makeMarket, fakeClient } from './helpers.js';
+import { makeMarket, fakeClient, shallowOk } from './helpers.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const fixture = sym => buildSeries(sym, JSON.parse(fs.readFileSync(path.join(ROOT, 'test/fixtures', `${sym.toLowerCase()}-daily-2026-12-18.json`), 'utf8')));
+const raw = sym => JSON.parse(fs.readFileSync(path.join(ROOT, 'test/fixtures', `${sym.toLowerCase()}-daily-1000-2026-12-18.json`), 'utf8'));   // 1,000 real daily candles, as the live fetch returns
+const fixture = sym => buildSeries(sym, raw(sym));
 const FROZEN = path.join(ROOT, 'docs/audit/2026-12-19/frozen');
 const ledger = () => fs.readFileSync(path.join(FROZEN, 'ledger.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
 const ix = (S, day) => S.t.indexOf(Date.parse(day + 'T00:00:00Z'));
@@ -109,7 +110,7 @@ test('closes are issued in order, once; a missing candle carries the target; an 
   // a scanner that was down from 11 to 17 Dec issues each missed close when it comes back, and ends where a daily one does
   const late = run(base, '2026-12-18', { BTC: B, ETH: E }, V13); assert.equal(late.log.length, 8); assert.equal(late.book.day, '2026-12-18'); assert.equal(late.book.coins.ETH.since, '2026-12-09');
   // BTC's candle for the close is missing: its issued target is carried and flagged; ETH is decided as usual
-  const cut = buildSeries('BTC', JSON.parse(fs.readFileSync(path.join(ROOT, 'test/fixtures/btc-daily-2026-12-18.json'), 'utf8')).filter(b => b[0] < Date.parse('2026-12-11T00:00:00Z')));
+  const cut = buildSeries('BTC', raw('BTC').filter(b => b[0] < Date.parse('2026-12-11T00:00:00Z')));
   const c = issueClose(base, { day: '2026-12-11', reading: OFF, coins: { BTC: cut, ETH: E }, C: V13, R });
   assert.deepEqual([c.book.coins.BTC.action, c.book.coins.BTC.cap.stop], ['HOLD HALF', base.coins.BTC.cap.stop]);
   assert.deepEqual([c.book.coins.BTC.exposure, c.book.coins.BTC.carried], [0.5, 'no-candle']);
@@ -135,7 +136,7 @@ test('applyIssued: the board shows what was issued; the replay is kept beside it
 const END = Date.UTC(2026, 10, 9);
 const setup = () => { const market = makeMarket({ coins: 45, days: 500 }), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pt-issued-')), client = fakeClient(market);
   const cfg = { ...config, universe: { ...config.universe, size: 20, candidates: 24 }, holdings: ['ETH', 'C03'], track: ['BTC', 'ETH'], watch: [], signal: { ...config.signal, coins: ['BTC', 'ETH', 'C03'] }, alerts: { ...config.alerts, heartbeatHourUTC: undefined } };
-  const scan = async (now, c = client) => { c.now = now; return runScan({ client: c, now, dataDir: dir, config: cfg, model }); };
+  const scan = async (now, c = client) => { c.now = now; return runScan({ client: c, now, dataDir: dir, config: shallowOk(cfg), model }); };
   const read = f => JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')), lines = () => fs.readFileSync(path.join(dir, 'ledger.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
   return { market, dir, client, cfg, scan, read, lines }; };
 
@@ -146,7 +147,7 @@ test('scan: one decision per close — a later scan with a different volume rank
   // six hours later the 24-hour volume ranking has turned over completely
   const flipped = Object.create(T.client); flipped.tickers = async function () { const t = await T.client.tickers.call(this); const max = Math.max(...t.map(x => x.quoteVolume)); return t.map(x => ({ ...x, quoteVolume: max * 1.5 - x.quoteVolume })); };
   // the test bites: left to today's ranking, the board for the SAME close would be built from other coins
-  flipped.now = now + 6 * 3600e3; const loose = await fetchBoard({ client: flipped, now: now + 6 * 3600e3, config: T.cfg, model });
+  flipped.now = now + 6 * 3600e3; const loose = await fetchBoard({ client: flipped, now: now + 6 * 3600e3, config: shallowOk(T.cfg), model });
   assert.notDeepEqual(loose.board.rows.map(r => r.sym).sort(), board1.rows.map(r => r.sym).sort());
   const out2 = await T.scan(now + 6 * 3600e3, flipped), issued2 = T.read('issued.json'), board2 = T.read('board.json');
   assert.equal(out2.frozenUniverse, true); assert.deepEqual(issued2, issued1, 'book, candidate set and input hash: unchanged');
@@ -215,10 +216,10 @@ test('market state: a fact that could not be measured is unknown — and only ma
 
 test('live fetch: coins that fail to load are counted, and the board carries whether its reading is decisive', async () => {
   const market = makeMarket({ coins: 45, days: 500 }), cfg = { ...config, universe: { ...config.universe, size: 20, candidates: 24 }, holdings: ['ETH'], track: ['BTC', 'ETH'], watch: [], signal: { ...config.signal, coins: ['BTC', 'ETH'] } };
-  const ok = fakeClient(market); ok.now = END + DAY + 600e3; const a = await fetchBoard({ client: ok, now: ok.now, config: cfg, model });
+  const ok = fakeClient(market); ok.now = END + DAY + 600e3; const a = await fetchBoard({ client: ok, now: ok.now, config: shallowOk(cfg), model });
   assert.deepEqual([a.board.market.missing, a.board.market.decisive], [0, true]);
   const lost = a.candidates.filter(s => s !== 'BTC' && s !== 'ETH').slice(0, 3), bad = fakeClient(market, { failing: new Set(lost) }); bad.now = ok.now;
-  const b = await fetchBoard({ client: bad, now: bad.now, config: cfg, model });
+  const b = await fetchBoard({ client: bad, now: bad.now, config: shallowOk(cfg), model });
   assert.equal(b.board.market.missing, 3); assert.equal(typeof b.board.market.decisive, 'boolean'); assert.equal(b.board.market.known.btcAbove200, true);
   assert.equal(readingOf(b.board.market) === null, !b.board.market.decisive);
 });
@@ -294,7 +295,7 @@ test('time limit: a tranche is sold at the close maxDays after its entry — the
   const { briefingFor } = await import('../engine/signal.js');
   // a coin that drifts sideways far under its 200-day average: no stop, no target, only the clock
   const n = 140, t0 = Date.UTC(2026, 0, 1), S = { sym: 'BTC', n, t: Array.from({ length: n }, (_, j) => t0 + j * DAY), c: Array(n).fill(100), h: Array(n).fill(101), l: Array(n).fill(99), rsi: Array(n).fill(45), e200: Array(n).fill(150) };
-  const C = { ...V13, maxDays: 90 }, cap = { t: S.t[10], entry: 100, stop: 90, why: 'rsi' };
+  const C = { ...V13, maxDays: 90, minBars200: 0 }, cap = { t: S.t[10], entry: 100, stop: 90, why: 'rsi' };   // (a 140-day toy series)
   const at = held => stepCoin(S, 10 + held, false, cap, C);
   assert.deepEqual([at(1).x, at(89).x, at(89).exit], [0.5, 0.5, undefined], 'held through day 89');
   assert.deepEqual([at(90).x, at(90).exit], [0, 'time'], 'sold at the close 90 days after the entry close');

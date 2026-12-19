@@ -14,7 +14,8 @@ const median = a => { const s = [...a].sort((x, y) => x - y); return s.length ? 
 // btc: featuresAt(BTC series, i) plus chg30; feats: universe features on the same day.
 // missing (live only): how many candidate coins could not be loaded for this close. A fact that could not be measured
 // is UNKNOWN, not false:
-//   • BTC's two facts are unknown when BTC's own indicators are not there;
+//   • BTC's two facts are unknown when BTC's own indicators are not there — and the 200-day one also when BTC's
+//     history is shorter than regime.minBars200 — too short for a 200-day EMA that no longer depends on where it started (series.js);
 //   • the breadth fact is unknown when fewer than regime.minBreadthMembers coins were measured, or when the coins that
 //     could not be loaded could have put the share on the other side of the threshold (every one of them counted as
 //     above, then every one as below).
@@ -34,7 +35,7 @@ export function marketState(btc, feats, R, { missing = 0 } = {}) {
   };
   const all = n + Math.max(0, missing), lo = all ? above / all : null, hi = all ? (above + Math.max(0, missing)) / all : null;
   const known = {
-    btcAbove200: !!btc && btc.above200 !== null && btc.above200 !== undefined,
+    btcAbove200: !!btc && btc.above200 !== null && btc.above200 !== undefined && (btc.bars ?? Infinity) >= (R.minBars200 ?? 0),   // too short a history for a 200-day EMA = unknown (series.js)
     btc30dUp: !!btc && btc.chg30 !== null && btc.chg30 !== undefined,
     breadthOk: n >= (R.minBreadthMembers ?? 20) && (lo >= R.breadthThreshold) === (hi >= R.breadthThreshold),
   };

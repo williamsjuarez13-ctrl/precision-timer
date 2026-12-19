@@ -8,7 +8,7 @@ import { scoreDue, scorecard } from '../engine/ledger.js';
 import { runScan } from '../scripts/scan.js';
 import config from '../pt.config.js';
 import model from '../model/model.js';
-import { makeMarket, fakeClient } from './helpers.js';
+import { makeMarket, fakeClient, shallowOk } from './helpers.js';
 
 test('ledger: a range forecast is scored once, at maturity, against the frozen levels', async () => {
   const e = { type: 'bands', id: 'bands|2026-01-01|X|7', day: '2026-01-01', due: '2026-01-08', sym: 'X', k: 7, ref: 100, sigma: 0.03, q: { p05: 80, p10: 85, p25: 93, p50: 100, p75: 107, p90: 116, p95: 122 } };
@@ -35,7 +35,7 @@ test('scan: forty simulated daily runs build a ledger with no duplicates, score 
   const cfg = { ...config, universe: { ...config.universe, size: 30, candidates: 45 }, holdings: ['ETH', 'C03'], track: ['BTC', 'ETH', 'C03', 'C04'], watch: [{ sym: 'ETH', level: 1e-6, label: 'far below' }],
     alerts: { ...config.alerts, heartbeatHourUTC: 0 } };
   let out;
-  for (let d = 40; d >= 0; d--) { const now = END - d * DAY + DAY + 600e3; client.now = now; out = await runScan({ client, now, dataDir: dir, config: cfg, model, notify: async t => sent.push(t) }); }
+  for (let d = 40; d >= 0; d--) { const now = END - d * DAY + DAY + 600e3; client.now = now; out = await runScan({ client, now, dataDir: dir, config: shallowOk(cfg), model, notify: async t => sent.push(t) }); }
   const lines = fs.readFileSync(path.join(dir, 'ledger.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
   const ids = lines.filter(l => l.id).map(l => l.id);
   assert.equal(new Set(ids).size, ids.length, 'duplicate ledger ids');
@@ -48,7 +48,7 @@ test('scan: forty simulated daily runs build a ledger with no duplicates, score 
   assert.equal(state.lastLedgerDay, '2026-11-09'); assert.equal(state.runs, 41); assert.equal(out.asOf, '2026-11-09');
   // a second run in the same hour adds nothing and sends nothing
   const before = fs.readFileSync(path.join(dir, 'ledger.jsonl'), 'utf8').length, n = sent.length;
-  await runScan({ client, now: client.now + 60e3, dataDir: dir, config: cfg, model, notify: async t => sent.push(t) });
+  await runScan({ client, now: client.now + 60e3, dataDir: dir, config: shallowOk(cfg), model, notify: async t => sent.push(t) });
   assert.equal(fs.readFileSync(path.join(dir, 'ledger.jsonl'), 'utf8').length, before); assert.equal(sent.length, n);
   assert.ok(JSON.parse(fs.readFileSync(path.join(dir, 'board.json'), 'utf8')).levels.some(l => l.kind === 'watch' && l.touch30 < 0.01));
 });
@@ -61,21 +61,21 @@ test('scan: when the exchange is unreachable from this host it uses the deployed
   const blocked = { ...good, tickers: async () => { throw new Error('HTTP 451'); }, daily: good.daily.bind(good) };
   let out;
   for (let d = 8; d >= 0; d--) { const now = END - d * DAY + DAY + 600e3; good.now = now;
-    out = await runScan({ client: blocked, now, dataDir: dir, config: cfg, model, fallbackBoard: async () => (await fetchBoard({ client: good, now, config: cfg, model })).board }); }
+    out = await runScan({ client: blocked, now, dataDir: dir, config: shallowOk(cfg), model, fallbackBoard: async () => (await fetchBoard({ client: good, now, config: shallowOk(cfg), model })).board }); }
   const card = JSON.parse(fs.readFileSync(path.join(dir, 'scorecard.json'), 'utf8')), board = JSON.parse(fs.readFileSync(path.join(dir, 'board.json'), 'utf8'));
   assert.equal(card.daysLogged, 9); assert.equal(card.bands[7].n, 2 * 2); assert.equal(card.rank[7].n, 2);
   assert.match(board.source, /board endpoint/); assert.equal(out.asOf, '2026-11-09');
-  await assert.rejects(runScan({ client: blocked, now: END + DAY + 600e3, dataDir: dir, config: cfg, model }), /451/);                       // no fallback configured → loud
-  await assert.rejects(runScan({ client: blocked, now: END + DAY + 600e3, dataDir: dir, config: cfg, model, fallbackBoard: async () => ({}) }), /nothing usable/);
+  await assert.rejects(runScan({ client: blocked, now: END + DAY + 600e3, dataDir: dir, config: shallowOk(cfg), model }), /451/);                       // no fallback configured → loud
+  await assert.rejects(runScan({ client: blocked, now: END + DAY + 600e3, dataDir: dir, config: shallowOk(cfg), model, fallbackBoard: async () => ({}) }), /nothing usable/);
 });
 
 test('scan: fails loudly when data is incomplete or stale, and leaves the previous board untouched', async () => {
   const market = makeMarket({ coins: 45, days: 500 }), END = Date.UTC(2026, 10, 9), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pt-test-'));
   const cfg = { ...config, universe: { ...config.universe, size: 30, candidates: 45 }, holdings: [], track: ['BTC'], watch: [] };
   const bad = fakeClient(market, { failing: new Set([...market.keys()].filter((_, i) => i % 2 === 1 && i > 1)) }); bad.now = END + DAY + 600e3;
-  await assert.rejects(runScan({ client: bad, now: bad.now, dataDir: dir, config: cfg, model }), /data incomplete/);
+  await assert.rejects(runScan({ client: bad, now: bad.now, dataDir: dir, config: shallowOk(cfg), model }), /data incomplete/);
   const stale = fakeClient(market); stale.now = END + DAY + 600e3;
-  await assert.rejects(runScan({ client: { ...stale, tickers: stale.tickers.bind(stale), daily: (s, l) => stale.daily(s, l, END - 3 * DAY) }, now: END + 2 * DAY, dataDir: dir, config: cfg, model }), /stale data/);
+  await assert.rejects(runScan({ client: { ...stale, tickers: stale.tickers.bind(stale), daily: (s, l) => stale.daily(s, l, END - 3 * DAY) }, now: END + 2 * DAY, dataDir: dir, config: shallowOk(cfg), model }), /stale data/);
   assert.ok(!fs.existsSync(path.join(dir, 'board.json')));
 });
 

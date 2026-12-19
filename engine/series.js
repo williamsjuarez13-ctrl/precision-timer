@@ -9,6 +9,17 @@ import { ema, rsi, atr, rollMax, rollMean, rollStd } from './indicators.js';
 
 export const DAY = 86400e3;
 
+// A 200-day EMA never quite forgets where it started: after i candles its first value still carries the weight
+// (199/201)^i — 1.5% at 420 candles, 0.7% at 500, 0.035% at 800, 0.005% at 1,000 — of however far that first value was
+// from the average an unlimited history would have had there (often tens of percent). Measured on the 18 Dec 2026
+// close: from 500 candles the value is 0.14% (BTC) and 0.31% (ETH) away from the 1,000-candle one, and yes/no facts
+// about it (above it? 15% under it?) came out differently on 6 and 11 of the last 219 closes. So a FACT about the
+// 200-day EMA is only called known when the series is deep enough at that bar — how deep is policy
+// (pt.config.js: regime.minBars200 for BTC's market fact, signal.capitulation.minBars200 for the tranche); shallower,
+// it is unknown — never a quietly different answer. (The direct fetch returns 1,000 candles for BTC and ETH; the
+// proxy used to cap at 500.)
+export const e200Known = (S, i, minBars = 0) => i + 1 >= minBars;
+
 // Split a raw history at discontinuities (trading halts, redenominations, a ticker being reused for
 // a new coin — LUNA 2022). Each segment is a separate instrument with its own indicator warm-up.
 export function splitSegments(bars) {
@@ -95,7 +106,7 @@ export function featuresAt(S, i) {
     atr: A, atrPct: A ? A / p * 100 : null,
     rsi: S.rsi[i],
     e20: S.e20[i], e50: S.e50[i], e200: S.e200[i],
-    above50: p > S.e50[i], above200: p > S.e200[i],
+    above50: p > S.e50[i], above200: p > S.e200[i], bars: i + 1,                // bars = how deep the series is at this bar
     v50: pct(p, S.e50[i]), v200: pct(p, S.e200[i]),
     ext20: A ? (p - S.e20[i]) / A : null,
     chg1: back(1), chg7: back(7), chg30: back(30),

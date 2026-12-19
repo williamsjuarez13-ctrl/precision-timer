@@ -12,7 +12,7 @@ import { emptyOutbox, enqueue, recover, due, begin, finish, deliver, health, fee
 import { runScan, deliverOutbox, telegramNotifier, writeAtomic } from '../scripts/scan.js';
 import config from '../pt.config.js';
 import model from '../model/model.js';
-import { makeMarket, fakeClient } from './helpers.js';
+import { makeMarket, fakeClient, shallowOk } from './helpers.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const END = Date.UTC(2026, 10, 9), T0 = END + DAY + 600e3;   // 00:10 UTC on 10 Nov: ten minutes after the 9 Nov close
@@ -20,7 +20,7 @@ const refuse = msg => Object.assign(new Error(msg), { definite: true });
 // one alert per day is enough to exercise delivery: the daily summary
 const setup = () => { const market = makeMarket({ coins: 45, days: 500 }), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pt-outbox-')), client = fakeClient(market);
   const cfg = { ...config, universe: { ...config.universe, size: 20, candidates: 24 }, holdings: ['ETH'], track: ['BTC', 'ETH'], watch: [], signal: { ...config.signal, coins: ['BTC', 'ETH'] }, alerts: { ...config.alerts, heartbeatHourUTC: 0 } };
-  const scan = async (now, extra = {}) => { client.now = now; return runScan({ client, now, dataDir: dir, config: cfg, model, ...extra }); };
+  const scan = async (now, extra = {}) => { client.now = now; return runScan({ client, now, dataDir: dir, config: shallowOk(cfg), model, ...extra }); };
   const read = f => JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')), rec = id => read('outbox.json').records.find(r => r.id === id);
   return { dir, scan, read, rec, id: 'heartbeat|2026-11-10' }; };
 

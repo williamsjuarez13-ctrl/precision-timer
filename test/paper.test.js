@@ -11,7 +11,7 @@ import { openAccount, placeOrder, fillDue, mark, summary, openSet, orderSet, fil
 import { runScan } from '../scripts/scan.js';
 import config from '../pt.config.js';
 import model from '../model/model.js';
-import { makeMarket, fakeClient } from './helpers.js';
+import { makeMarket, fakeClient, shallowOk } from './helpers.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const P = { ...PAPER_DEFAULTS }, close = d => new Date(Date.parse(d + 'T00:00:00Z') + DAY).toISOString(), near = (a, b, tol = 1e-6) => assert.ok(Math.abs(a - b) <= tol, `${a} ≠ ${b}`);
@@ -104,7 +104,7 @@ test('four strategies, one window: the published ETH signals of 28 Nov – 18 De
 test('scan: orders wait for the scan after the alert went out, fills use that scan\'s price, and a restart repeats nothing', async () => {
   const market = makeMarket({ coins: 45, days: 500 }), END = Date.UTC(2026, 10, 9), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pt-paper-')), client = fakeClient(market), sent = [];
   const cfg = { ...config, universe: { ...config.universe, size: 30, candidates: 45 }, holdings: ['ETH'], track: ['BTC', 'ETH'], watch: [], signal: { ...config.signal, coins: ['BTC', 'ETH'] }, alerts: { ...config.alerts, heartbeatHourUTC: undefined } };
-  const scan = async now => { client.now = now; return runScan({ client, now, dataDir: dir, config: cfg, model, notify: async t => { sent.push(t); } }); };
+  const scan = async now => { client.now = now; return runScan({ client, now, dataDir: dir, config: shallowOk(cfg), model, notify: async t => { sent.push(t); } }); };
   const read = f => JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
   // sixty days, two scans a day: ten minutes after the close, and an hour later
   for (let d = 60; d >= 0; d--) { const t = END - d * DAY + DAY + 600e3; await scan(t); await scan(t + 3600e3); }

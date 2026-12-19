@@ -78,6 +78,7 @@ export function issueClose(book, { day, reading, coins, C, R, meta = {} }) {
     out[sym] = { exposure: s.x, action, mode: s.mode, exit: s.exit || null, close: sig6(S.c[i]),
       cap: s.cap ? { since: iso(s.cap.t), entry: sig6(s.cap.entry), stop: sig6(s.cap.stop), why: s.cap.why || 'rsi' } : null,
       since: same && prev.since ? prev.since : day, sincePrice: same && prev.since ? prev.sincePrice : sig6(S.c[i]) };
+    if (s.shallow) { out[sym].shallow = true; events.push({ type: 'shallow', sym, day, text: `${sym}: only ${i + 1} candles were available — too few for its 200-day EMA (needs ${C.minBars200}), so the tranche's entry and target-exit conditions were not evaluated at this close; the stop and the time limit were` }); }
     if (!same) changes.push({ sym, action, from: prev.exposure, to: s.x });
   }
   // a coin that was in the book but is no longer briefed keeps its last record, untouched and marked
@@ -237,7 +238,7 @@ export function applyIssued(board, book, { nextOf = null, history = null, source
   for (const [sym, s] of Object.entries(board.signals || {})) {
     const b = book.coins[sym]; if (!b) continue;
     const agrees = !div.some(d => d.sym === sym);
-    Object.assign(s, { exposure: b.exposure, action: b.action, mode: b.mode, exit: b.exit || null, cap: b.cap || null, changedToday: isChange(b.action), carried: b.carried || false });
+    Object.assign(s, { exposure: b.exposure, action: b.action, mode: b.mode, exit: b.exit || null, cap: b.cap || null, changedToday: isChange(b.action), carried: b.carried || false, shallow: !!b.shallow });
     if (b.since) { s.since = b.since; s.sincePrice = b.sincePrice; }
     if (nextOf) s.next = nextOf(sym, b) || []; else if (!agrees) s.next = [];
     if (history && history[sym] && s.history) for (const [day, x] of history[sym]) { const j = s.history.days.indexOf(day); if (j >= 0) s.history.x[j] = x; }

@@ -63,23 +63,49 @@ function bilinear(grid, xs, xt) {
   return grid[i0][j0] * (1 - a) * (1 - b) + grid[i0 + 1][j0] * a * (1 - b) + grid[i0][j0 + 1] * (1 - a) * b + grid[i0 + 1][j0 + 1] * a * b;
 }
 
-// A long plan — buy at `entry`, sell at `target` or `stop`, whichever trades first, give up after k
-// days. Returns measured probabilities and the expectancy in R (1R = entry − stop).
-//   pTarget / pStop / pOpen : what happened to every historical coin-day with the same geometry in σ
-//   rr        : reward-to-risk of the plan as drawn
+// A long plan — buy at `entry`, sell at `target` or `stop`, whichever trades first, give up after k days.
+//
+// Two different questions, kept apart:
+//   1. PENDING: will the entry trade at all? Only asked when `price` (where the coin is now) is given and is not the
+//      entry. pending.pFill = how often a level that far away traded within k days.
+//   2. ONCE FILLED: target first, stop first, or neither by the time limit — measured from every coin-day with the
+//      same stop and target distance in σ, starting AT the entry, the k days counted from the fill. These are
+//      conditional on the fill. They are not measured from days that followed a move to the entry: a buy order that
+//      fills on the way down starts from a falling market, which this table does not know about.
+//
+// The expectancy is in R (1R = entry − stop) and adds up from ARITHMETIC payoffs, term by term:
+//   terms.target  = pTarget ×  rr                       rr = (target − entry) / (entry − stop)
+//   terms.stop    = pStop   × −1                        (filled at the stop: a gap through it loses more — not modelled)
+//   terms.open    = pOpen   × openR                     openR = (E[price at the time limit] / entry − 1) / (1 − stop / entry),
+//                                                       E[·] from the mean and spread of ln(price / entry) among the
+//                                                       plans still open — not the mean log return divided by the stop
+//                                                       distance in σ, which is what this used to report
+//   terms.costs   = −(feeRate + slippage) × (entry + expected exit price) / (entry − stop)      one trade in, one out
+//   expR          = the sum of the four;  expRGross = without costs
+//   expRPlaced    = pending.pFill × expR   (an order that never fills earns nothing)
+//
 //   breakeven : win rate needed for rr to break even = 1 / (1 + rr)
-//   expR      : pTarget·rr − pStop·1 + pOpen·(average R of plans still open at the time limit)
 //   clamped   : true when the stop or target lies outside the measured grid (answer is the edge value)
-export function planOdds(model, { entry, stop, target, sigma, k }) {
+//   calibration : how these odds did out of sample for the default plan (model.forecast.validation) — or null
+export function planOdds(model, { entry, stop, target, sigma, k, price = null, feeRate = 0, slippage = 0 }) {
   if (!(stop > 0) || !(entry > stop) || !(target > entry) || !(sigma > 0)) return null;
   const P = tablesFor(model, sigma).plan[k]; if (!P) return null;
   const xs = Math.log(entry / stop) / sigma, xt = Math.log(target / entry) / sigma;
   const pTarget = bilinear(P.pT, xs, xt), pStop = bilinear(P.pS, xs, xt), pOpen = Math.max(0, 1 - pTarget - pStop);
-  const rr = (target - entry) / (entry - stop);
-  const openR = bilinear(P.mz, xs, xt) / xs;          // mean z of still-open plans, in units of the stop distance
+  const rr = (target - entry) / (entry - stop), risk = 1 - stop / entry;
+  const mz = bilinear(P.mz, xs, xt), vz = P.vz ? Math.max(0, bilinear(P.vz, xs, xt)) : 0;
+  const openRatio = Math.exp(sigma * mz + 0.5 * sigma * sigma * vz);          // E[price at the time limit / entry] for plans still open
+  const openR = (openRatio - 1) / risk;
+  const exitPrice = pTarget * target + pStop * stop + pOpen * entry * openRatio;
+  const terms = { target: pTarget * rr, stop: -pStop, open: pOpen * openR, costs: -(feeRate + slippage) * (entry + exitPrice) / (entry - stop) };
+  const expRGross = terms.target + terms.stop + terms.open, expR = expRGross + terms.costs;
+  const away = price > 0 ? Math.abs(Math.log(entry / price)) / sigma : 0, isPending = price > 0 && away > 0.05;
+  const pFill = isPending ? touchProb(model, price, entry, sigma, k) : 1;
+  const V = model.forecast.validation, vp = V && V[V.chosen] && V[V.chosen].plan;
   return {
-    pTarget, pStop, pOpen, rr, breakeven: 1 / (1 + rr),
-    expR: pTarget * rr - pStop + pOpen * openR,
+    pTarget, pStop, pOpen, rr, breakeven: 1 / (1 + rr), openR, terms, expRGross, expR,
+    pending: isPending ? { pFill, distancePct: (entry / price - 1) * 100, distanceSigma: away } : null, expRPlaced: pFill * expR,
+    calibration: vp ? { from: V.split, n: vp.n, predictedTarget: vp.predictedTarget, realisedTarget: vp.realisedTarget, predictedStop: vp.predictedStop, realisedStop: vp.realisedStop, predictedR: vp.predictedR ?? null, realisedR: vp.realisedR ?? null } : null,
     xs, xt, clamped: xs < STOPS[0] || xs > STOPS[STOPS.length - 1] || xt < TARGETS[0] || xt > TARGETS[TARGETS.length - 1],
   };
 }
