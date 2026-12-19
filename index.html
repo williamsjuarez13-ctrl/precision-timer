@@ -83,7 +83,7 @@ footer{color:var(--txt3);font-size:12px;margin-top:22px}
   <div id="banners"></div>
   <div id="guardBanner"></div>
   <section class="card" id="briefing"><h2>Daily briefing</h2><p class="note">Loading…</p></section>
-  <section class="card" id="guard" hidden><h2>Position guard</h2></section>
+  <div id="guards"></div>
   <div class="grid g2">
     <section class="card" id="market"><h2>Market</h2><p class="note">Loading…</p></section>
     <section class="card" id="mine"><h2>Your coins</h2><p class="note">Loading…</p></section>
@@ -105,7 +105,7 @@ import config from './pt.config.js';
 import model from './model/model.js';
 import { bands, touchProb, planOdds, isExtrapolated, HORIZONS } from './engine/forecast.js';
 import { readPosition, isAddress } from './engine/aave4.js';
-import { report as positionReport } from './engine/position.js';
+import { report as positionReport, assess } from './engine/position.js';
 
 const $ = id => document.getElementById(id);
 const h = (tag, attrs = {}, ...kids) => { const e = document.createElement(tag); for (const [k, v] of Object.entries(attrs)) { if (v === null || v === undefined || v === false) continue; if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else if (k === 'html') e.innerHTML = v; else e.setAttribute(k, v); } for (const c of kids.flat()) if (c !== null && c !== undefined && c !== false) e.append(c.nodeType ? c : document.createTextNode(String(c))); return e; };
@@ -400,100 +400,143 @@ function renderBriefing() {
 }
 
 /* ───────── position guard ─────────
-   One wallet's lending position, read straight from the chain in this browser (engine/aave4.js: public eth_call
+   One wallet's lending positions, read straight from the chain in this browser (engine/aave4.js: public eth_call
    requests, nothing signed) and worked out by engine/position.js. The address is typed here, kept in this
-   browser's storage and sent to the RPC endpoints in pt.config.js → position.rpc — nowhere else. */
-const G = config.position || null, WKEY = 'pt.guard.wallet';
+   browser's storage and sent to the RPC endpoints in pt.config.js → position[].rpc — nowhere else.
+   Order of every render: is the snapshot current and complete (position.js → assess)? Only then is anything
+   concluded — "no debt" included. Boundaries are arithmetic; touch frequencies are history; they are labelled apart. */
+const GUARDS = [].concat(config.position || []).filter(Boolean), WKEY = 'pt.guard.wallet';
 let wallet = ''; try { wallet = localStorage.getItem(WKEY) || ''; } catch { /* storage blocked: the address lasts for this page view only */ }
-const setWallet = v => { wallet = v; try { if (v) localStorage.setItem(WKEY, v); else localStorage.removeItem(WKEY); } catch { /* same */ } guard = { pos: null, err: null, busy: false }; renderGuard(); if (v) loadGuard(); };
-let guard = { pos: null, err: null, busy: false };
+const guards = GUARDS.map(() => ({ pos: null, err: null, busy: false }));
+const setWallet = v => { wallet = v; try { if (v) localStorage.setItem(WKEY, v); else localStorage.removeItem(WKEY); } catch { /* same */ } guards.forEach(g => Object.assign(g, { pos: null, err: null, busy: false })); renderGuards(); if (v) GUARDS.forEach((_, k) => loadGuard(k)); };
 const usd = v => (v < 0 ? '−$' : '$') + Math.round(Math.abs(v)).toLocaleString('en-US');
 const qty = v => (v >= 1000 ? v.toLocaleString('en-US', { maximumFractionDigits: 0 }) : v >= 10 ? v.toFixed(2) : v.toFixed(3));
-async function loadGuard() {
-  if (!G || !isAddress(wallet) || guard.busy) return;
-  guard.busy = true; const asked = wallet;
-  try { const pos = await readPosition({ rpc: G.rpc, spoke: G.spoke, wallet, coins: G.coins }); if (asked === wallet) guard = { pos, err: null, busy: false }; }
-  catch (e) { if (asked === wallet) guard = { pos: guard.pos, err: String(e && e.message || e), busy: false }; }
-  guard.busy = false; renderGuard();
+async function loadGuard(k) {
+  const G = GUARDS[k], g = guards[k]; if (!G || !isAddress(wallet) || g.busy) return;
+  g.busy = true; const asked = wallet;
+  try { const pos = await readPosition({ rpc: G.rpc, spoke: G.spoke, wallet, coins: G.coins, stable: G.stable || [], chainId: G.chainId ?? null }); if (asked === wallet) { g.pos = pos; g.err = null; } }
+  catch (e) { if (asked === wallet) g.err = String(e && e.message || e); }
+  g.busy = false; renderGuards();
 }
-function renderGuard() {
-  const el = $('guard'), bn = $('guardBanner'); if (!G) { el.hidden = true; bn.replaceChildren(); return; }
-  el.hidden = false;
-  const head = (...right) => h('div', { class: 'gh' }, h('h2', {}, 'Position guard — ' + G.market), h('span', { class: 'note' }, ...right));
-  if (!isAddress(wallet)) {
-    const inp = h('input', { class: 'addr', type: 'text', placeholder: '0x… wallet address', 'aria-label': 'wallet address', autocomplete: 'off', spellcheck: 'false' }), msg = h('span', { class: 'note' });
-    const go = () => { const v = inp.value.trim(); if (isAddress(v)) setWallet(v); else msg.textContent = 'That is not a wallet address (0x followed by 40 characters).'; };
-    inp.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
-    bn.replaceChildren();
-    el.replaceChildren(head(), h('p', { class: 'note' }, 'Watch a borrowing position on this lending market: its health factor, the liquidation line, how often a line that far away has traded, what a liquidation would take and what moves the line. Read-only — nothing is signed and no wallet is connected.'),
-      h('div', { class: 'row' }, inp, h('button', { onclick: go }, 'Watch'), msg),
-      h('p', { class: 'note muted' }, 'The address is kept in this browser only and is sent to the public Avalanche RPC to read the position — not to PrecisionTimer, and it is never written to the repository.'));
-    return;
-  }
+const utcTime = s => new Date(s * 1000).toISOString().slice(11, 19) + ' UTC';
+function guardCard(k, banners) {
+  const G = GUARDS[k], g = guards[k], P = g.pos, el = h('section', { class: 'card', id: k ? 'guard' + k : 'guard' });
   const short = wallet.slice(0, 6) + '…' + wallet.slice(-4), forget = h('button', { onclick: () => setWallet(''), title: 'Remove the address from this browser' }, 'Forget');
-  const P = guard.pos;
-  if (!P) { bn.replaceChildren(); el.replaceChildren(head(short, ' ', forget), h('p', { class: 'note' }, guard.err ? `Could not read the position: ${guard.err}. Trying again every ${G.refreshSeconds} seconds.` : 'Reading the position from the chain…')); return; }
-  const R = positionReport(P, { targets: G.targets }), legOf = c => P.legs.find(l => l.sym === c), main = R.main;
-  const age = h('span', {}, `block ${P.block.toLocaleString('en-US')} · read ${ago(new Date(P.at).toISOString())}`);
-  const byValue = (a, b) => b.amount * b.price - a.amount * a.price;
-  const holdings = P.legs.slice().sort(byValue).map(l => `${qty(l.amount)} ${l.sym}`).join(' · ') || 'none', owed = P.debts.slice().sort(byValue).filter(d => d.value >= 1).map(d => `${Math.round(d.amount).toLocaleString('en-US')} ${d.token}`).join(' · ') || 'none';
-  if (!(P.debt > 0)) { bn.replaceChildren(); el.replaceChildren(head(short, ' ', forget), h('p', { class: 'note' }, `No debt on this market — nothing can be liquidated. Supplied: ${[...P.legs, ...P.idle].map(l => `${qty(l.amount)} ${l.sym}`).join(' · ') || 'nothing'}. `, age)); return; }
-  // the legs must add up to the market's own health factor; if they do not, show the market's number and no lines
-  if (!(P.check.diff < 0.002)) { bn.replaceChildren(); el.replaceChildren(head(short, ' ', forget),
+  const head = h('div', { class: 'gh' }, h('h2', {}, 'Position guard — ' + G.market), h('span', { class: 'note' }, short, ' ', forget));
+  const every = Math.max(20, G.refreshSeconds || 60);
+  const scope = h('p', { class: 'note muted', style: 'margin-top:8px' }, `Monitoring scope: this panel re-reads the chain every ${every} seconds only while this page is open and visible. It is not a background alarm — nothing watches the position when the page is closed, asleep or offline.`);
+  if (!P) { el.append(head, h('p', { class: 'note' }, g.err ? `Could not read the position: ${g.err}. Trying again every ${every} seconds. Nothing is concluded until a read succeeds.` : 'Reading the position from the chain…'), scope); return el; }
+  const R = positionReport(P, { targets: G.targets }), legOf = c => P.legs.find(l => l.sym === c) || R.debts.find(d => d.sym === c), main = R.main;
+  const prices = board ? Object.fromEntries(all().map(r => [r.sym, r.price])) : {};
+  const A = assess(P, R, { now: Date.now(), maxReadAgeS: G.maxReadAgeSeconds, maxBlockAgeS: G.maxBlockAgeSeconds, maxOracleAgeS: G.maxOracleAgeSeconds, oracleTol: G.oracleTolerance, chainId: G.chainId ?? null, prices });
+  const asOf = `block ${P.block.toLocaleString('en-US')}${P.blockTime ? ' · block time ' + utcTime(P.blockTime) : ''} · read ${ago(new Date(P.at).toISOString())}`;
+  const whyList = list => h('ul', { style: 'margin:6px 0 0;padding-left:18px;font-size:12.5px;color:var(--txt2)' }, ...list.map(w => h('li', {}, w.text)));
+  const hfText = Number.isFinite(R.hf) ? R.hf.toFixed(3) : '∞';
+  // 1. not current → nothing is concluded, whatever the old snapshot says (a debt-free one too)
+  if (A.stale) {
+    banners.push(h('div', { class: 'alert critical' }, h('span', {}, '✕'), h('span', {}, h('b', {}, `Position guard (${G.market}): not current. `), A.why.filter(w => w.stale)[0].text + '. No safety conclusion is shown. ', h('a', { href: '#' + el.id }, 'Details ↓'))));
+    el.append(head, h('div', { class: 'hero' }, h('span', { class: 'big', style: 'color:var(--txt3)' }, '—'), h('span', { class: 'lbl' }, 'no current health factor'), h('span', { class: 'chip st-critical', style: 'white-space:normal' }, h('span', { class: 'dot' }), 'stale — nothing is concluded')),
+      h('div', { class: 'alert critical' }, h('span', {}, '✕'), h('span', {}, h('b', {}, 'This snapshot is not current. '), g.err ? `The last read failed (${g.err}). ` : '', 'An answer from an endpoint is not proof of a fresh chain, and an old snapshot — even one with no debt — says nothing about now.', whyList(A.why.filter(w => w.stale)))),
+      h('p', { class: 'note' }, `Last successful read, for reference only (${asOf}): health factor ${hfText}, debt ${usd(R.debt)}, collateral ${usd(R.collateral)}.`), scope);
+    return el;
+  }
+  const gapNote = A.ok ? null : h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Incomplete assessment. '), 'What follows covers only what could be read and repriced; "no boundary within reach" here is not a statement of safety.', whyList(A.why)));
+  // 2. no debt (current snapshot only)
+  if (!(P.debt > 0)) { el.append(head, gapNote, h('p', { class: 'note' }, `No debt on this market at ${asOf}, so nothing can be liquidated at that block. Supplied: ${[...P.legs, ...P.idle].map(l => `${qty(l.amount)} ${l.sym}`).join(' · ') || 'nothing'}.`), scope); return el; }
+  // 3. the legs must add up to the market's own health factor; if they do not, show the market's number and no boundaries
+  if (!(P.check.diff < 0.002)) { el.append(head,
     h('div', { class: 'hero' }, h('span', { class: 'big' }, Number.isFinite(P.chain.hf) ? P.chain.hf.toFixed(3) : '—'), h('span', { class: 'lbl' }, 'health factor, as the market reports it')),
-    h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'The parts do not add up to that number. '), `Collateral and debt read from the chain give ${P.check.hf.toFixed(3)}, so no liquidation line is drawn. Check the position on the lending market's own page.`)), h('p', { class: 'note' }, age)); return; }
-  // odds a level trades: the coin's own measured table (engine/forecast.js), from the oracle price, with the board's volatility
+    h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'The parts do not add up to that number. '), `Collateral and debt read from the chain give ${P.check.hf.toFixed(3)}, so no boundary is drawn. Check the position on the lending market's own page.`)), h('p', { class: 'note' }, asOf), scope); return el; }
+  const byValue = (a, b) => b.amount * b.price - a.amount * a.price;
+  const holdings = P.legs.slice().sort(byValue).map(l => `${qty(l.amount)} ${l.sym}`).join(' · ') || 'none', owed = P.debts.slice().sort(byValue).filter(d => d.value >= 1).map(d => `${d.amount >= 100 ? Math.round(d.amount).toLocaleString('en-US') : qty(d.amount)} ${d.token}`).join(' · ') || 'none';
+  // historical touch frequency of ONE coin's level: the coin's own measured table (engine/forecast.js), from the oracle price, with the board's volatility
   const odds = (coin, level, k) => { const r = board && rowOf(coin), l = legOf(coin); return r && l && r.sigma > 0 && level > 0 ? touchProb(model, l.price, level, r.sigma, k) : null; };
   const far = (coin, level) => { const r = board && rowOf(coin), l = legOf(coin); return !!(r && l && r.sigma > 0 && level > 0 && isExtrapolated(l.price, level, r.sigma)); };
   const po = (coin, level, k) => { const v = odds(coin, level, k); return v === null ? '—' : (v < 0.005 ? '<1%' : pc(v)) + (far(coin, level) ? '*' : ''); };
-  const L0 = R.lines[0], reach = L0 && L0.drop !== null, c0 = reach ? L0.moving[0] : null, o7 = reach ? odds(c0, L0.prices[c0], 7) : null;
-  const st = R.hf < 1 ? 'critical' : !reach ? 'good' : o7 === null ? 'warning' : o7 >= G.status.critical ? 'critical' : o7 >= G.status.serious ? 'serious' : o7 >= G.status.warning ? 'warning' : 'good';
-  const chipText = R.hf < 1 ? 'under 1.00 — can be liquidated now' : !reach ? 'no liquidation line within reach' : `line ${pc(L0.drop, 1)} away${o7 === null ? '' : ` · trades within 7 days ${pc(o7)} of the time`}`;
+  const away = L => (L.k === null ? '—' : L.dir === 'up' ? '+' + pc(L.rise, 1) : '−' + pc(L.drop, 1));
+  const L0 = R.lines[0], reach = !!(L0 && L0.k !== null), c0 = reach ? L0.moving[0] : null, o7 = reach ? odds(c0, L0.prices[c0], 7) : null, dist0 = reach ? (L0.dir === 'up' ? L0.rise : L0.drop) : null;
+  const st = R.hf < 1 ? 'critical' : !A.ok ? 'warning' : !reach ? 'good' : o7 === null ? 'warning' : o7 >= G.status.critical ? 'critical' : o7 >= G.status.serious ? 'serious' : o7 >= G.status.warning ? 'warning' : 'good';
+  const chipText = R.hf < 1 ? 'under 1.00 — can be liquidated now' : !A.ok ? 'incomplete assessment — see below' : !reach ? 'no price boundary within reach' : `boundary ${pc(dist0, 1)} ${L0.dir === 'up' ? 'above' : 'away'}${o7 === null ? '' : ` · ${c0} has traded that far within 7 days ${pc(o7)} of the time`}`;
   const two = (a, b) => h('td', {}, a, b ? h('div', { class: 'sub' }, b) : null);
-  const lineName = L => (L.moving.length > 1 ? 'All fall together' : `${L.moving[0]} alone`);
-  const priceCell = px => h('td', {}, ...R.coins.filter(c => c in px).flatMap((c, k) => [k ? h('br') : null, `${c} ${fp(px[c])}`]));
-  const lineRows = [h('tr', {}, h('td', {}, 'Now'), priceCell(Object.fromEntries(R.coins.map(c => [c, legOf(c).price]))), h('td', {}, ''), h('td', {}, ''), h('td', {}, '')),
-    ...R.lines.map(L => h('tr', {}, h('td', {}, lineName(L)), L.drop === null ? h('td', {}, 'cannot be reached') : priceCell(L.prices),
-      h('td', {}, L.drop === null ? '—' : '−' + pc(L.drop, 1)), h('td', {}, L.drop === null ? '—' : po(L.moving[0], L.prices[L.moving[0]], 7)), h('td', {}, L.drop === null ? '—' : po(L.moving[0], L.prices[L.moving[0]], 30))))];
+  const lineName = L => (L.moving.length > 1 ? 'All move together' : `${L.moving[0]} alone`);
+  const priceCell = px => h('td', {}, ...R.coins.filter(c => c in px).flatMap((c, j) => [j ? h('br') : null, `${c} ${fp(px[c])}`]));
+  const nowPx = Object.fromEntries(R.coins.map(c => [c, (legOf(c) || {}).price]).filter(([, p]) => p > 0));
+  const lineRows = [h('tr', {}, h('td', {}, 'Now'), priceCell(nowPx), h('td', {}, ''), h('td', {}, ''), h('td', {}, '')),
+    ...R.lines.map(L => h('tr', {}, h('td', {}, lineName(L)), L.k === null ? h('td', {}, 'no price reaches it') : priceCell(L.prices),
+      h('td', {}, away(L)), h('td', {}, L.k === null ? '—' : po(L.moving[0], L.prices[L.moving[0]], 7)), h('td', {}, L.k === null ? '—' : po(L.moving[0], L.prices[L.moving[0]], 30))))];
   const hitRows = R.atLine.map(x => h('tr', {}, two(`${qty(x.amount)} ${x.sym}`, x.all ? 'all of it' : null), h('td', {}, usd(x.repaid)), two(usd(x.penalty), pc(x.bonus - 1, 2) + ' of the debt repaid'), h('td', {}, Number.isFinite(x.hfAfter) ? x.hfAfter.toFixed(2) : '—')));
-  const tgtRows = R.targets.map(t => { const lv = t.line && t.line.drop !== null && main ? t.line.prices[main] : null;
-    return h('tr', {}, h('td', {}, t.hf.toFixed(2)), h('td', {}, usd(t.repay)), t.sell ? two(`${qty(t.sell.amount)} ${t.sell.sym}`, usd(t.sell.value)) : h('td', {}, 'not enough'),
-      lv === null ? h('td', {}, 'none') : two(fp(lv), '−' + pc(t.line.drop, 1)), h('td', {}, lv === null ? '—' : po(main, lv, 30))); });
+  const bCell = L => { const lv = L && L.k !== null && main && main in L.prices ? L.prices[main] : null; return lv === null ? h('td', {}, 'none') : two(fp(lv), away(L)); };
+  const unverified = R.targets.some(t => t.sell && t.sell.basis !== 'latest');
+  const tgtRows = R.targets.map(t => h('tr', {}, h('td', {}, t.hf.toFixed(2)), h('td', {}, usd(t.repay)), bCell(t.line),
+    t.sell ? two(`${qty(t.sell.amount)} ${t.sell.sym}${t.sell.basis === 'latest' ? '' : ' †'}`, usd(t.sell.value)) : h('td', {}, 'not enough'), t.sell ? bCell(t.sell.line) : h('td', {}, '—')));
   const row = main && board ? rowOf(main) : null, sig = main && board && board.signals ? board.signals[main] : null, lineMain = reach && main in L0.prices ? L0.prices[main] : null;
   const contrast = [];
   if (R.leverage) contrast.push(`This position is ${R.leverage.toFixed(1)}× long: each 1% the collateral falls takes about ${R.leverage.toFixed(1)}% off your equity.`);
   if (sig) contrast.push(` The timer's ${main} signal is ${sig.action} — ${Math.round(sig.exposure * 100)}% of an allocation, with no borrowing${board.market.gate === 'OFF' ? '; the exposure gate is OFF' : ''}.`);
-  if (sig && sig.cap && lineMain !== null) contrast.push(sig.cap.stop < lineMain ? ` Its stop is a daily close below ${fp(sig.cap.stop)} — under this position's line (${fp(lineMain)}), so the position is liquidated before that stop is reached.` : ` Its stop is a daily close below ${fp(sig.cap.stop)}, above this position's line (${fp(lineMain)}).`);
-  bn.replaceChildren(...(st === 'critical' || st === 'serious' ? [h('div', { class: 'alert ' + (st === 'critical' ? 'critical' : 'warning') }, h('span', {}, st === 'critical' ? '✕' : '!'), h('span', {}, h('b', {}, `Position guard: health factor ${R.hf.toFixed(3)}. `),
-    R.hf < 1 ? 'Under 1.00 — it can be liquidated now.' : `The liquidation line is ${pc(L0.drop, 1)} away${lineMain !== null ? ` (${main} ${fp(lineMain)})` : ''}${o7 === null ? '' : `; a line that close has traded within 7 days ${pc(o7)} of the time`}. `, h('a', { href: '#guard' }, 'Details ↓')))] : []));
+  if (sig && sig.cap && lineMain !== null) contrast.push(sig.cap.stop < lineMain ? ` Its stop is a daily close below ${fp(sig.cap.stop)} — under this position's boundary (${fp(lineMain)}), so the position is liquidated before that stop is reached.` : ` Its stop is a daily close below ${fp(sig.cap.stop)}, above this position's boundary (${fp(lineMain)}).`);
+  if ((st === 'critical' || st === 'serious') && R.hf >= 1 && A.ok) banners.push(h('div', { class: 'alert ' + (st === 'critical' ? 'critical' : 'warning') }, h('span', {}, st === 'critical' ? '✕' : '!'), h('span', {}, h('b', {}, `Position guard (${G.market}): health factor ${R.hf.toFixed(3)}. `),
+    `The boundary is ${pc(dist0, 1)} away${lineMain !== null ? ` (${main} ${fp(lineMain)})` : ''}${o7 === null ? '' : `; ${c0} has traded that far within 7 days ${pc(o7)} of the time`}. `, h('a', { href: '#' + el.id }, 'Details ↓'))));
+  if (R.hf < 1) banners.push(h('div', { class: 'alert critical' }, h('span', {}, '✕'), h('span', {}, h('b', {}, `Position guard (${G.market}): health factor ${R.hf.toFixed(3)}. `), 'Under 1.00 — it can be liquidated now. ', h('a', { href: '#' + el.id }, 'Details ↓'))));
+  if (!A.ok && R.hf >= 1) banners.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, `Position guard (${G.market}): incomplete assessment. `), A.why[0].text + '. ', h('a', { href: '#' + el.id }, 'Details ↓'))));
   const table = (heads, rows) => h('div', { class: 'scroll' }, h('table', { class: 'gt' }, h('thead', {}, h('tr', {}, ...heads.map(t => h('th', {}, t)))), h('tbody', {}, rows)));
-  el.replaceChildren(...[head(short, ' ', forget),
+  const C = R.conditions, cfList = P.legs.map(l => `${l.sym} ${pc(l.cf)}`).join(', ');
+  const condText = !C.known ? `Collateral settings this wallet is held to: ${cfList}. The market's latest settings could not be read, so what a borrow or a withdrawal would do to them is unknown.`
+    : C.changed.length ? `Collateral settings this wallet is held to: ${cfList}. The market's latest differ — ${C.changed.map(c => `${c.sym} ${pc(c.stored.cf)} → ${pc(c.latest.cf)}`).join(', ')}. A borrow, a withdrawal or switching a collateral off moves the wallet to the latest ones: the same position would then read ${C.hfLatest.toFixed(3)} instead of ${R.hf.toFixed(3)}.`
+    : `Collateral settings this wallet is held to: ${cfList} — the same as the market's latest today, so a borrow or a withdrawal would not change them. If the market lowers them later, the next borrow or withdrawal applies the lower ones.`;
+  el.append(...[head,
     h('div', { class: 'hero' }, h('span', { class: 'big' }, R.hf.toFixed(3)), h('span', { class: 'lbl' }, 'health factor · liquidation under 1.00'), h('span', { class: 'chip st-' + st, style: 'white-space:normal' }, h('span', { class: 'dot' }), chipText)),
-    guard.err ? h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Not refreshed. '), `The last read failed (${guard.err}); these numbers are from ${ago(new Date(P.at).toISOString())}.`)) : null,
+    g.err ? h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Not refreshed. '), `The last read failed (${g.err}); these numbers are from ${ago(new Date(P.at).toISOString())} and stop being shown as current after ${G.maxReadAgeSeconds || 180} seconds.`)) : null,
+    gapNote,
     h('div', { class: 'kv' },
       h('div', { class: 'tile' }, h('div', { class: 'v' }, usd(R.collateral)), h('div', { class: 'l' }, 'collateral'), h('div', { class: 's' }, holdings)),
       h('div', { class: 'tile' }, h('div', { class: 'v' }, usd(R.debt)), h('div', { class: 'l' }, 'debt'), h('div', { class: 's' }, owed)),
       h('div', { class: 'tile' }, h('div', { class: 'v' }, usd(R.net)), h('div', { class: 'l' }, 'yours'), h('div', { class: 's' }, 'collateral − debt')),
       h('div', { class: 'tile' }, h('div', { class: 'v' }, R.leverage ? R.leverage.toFixed(1) + '×' : '—'), h('div', { class: 'l' }, 'leverage'), h('div', { class: 's' }, `${pc(R.avgCf)} of the collateral counts`))),
-    R.lines.length ? h('h3', { style: 'margin-top:14px' }, 'Liquidation line — and how often a line that far away has traded') : h('p', { class: 'note', style: 'margin-top:10px' }, 'None of the collateral is a market coin on the board, so no price line is drawn.'),
-    R.lines.length ? table(['If', 'Line', 'Away', 'Within 7 days', '30 days'], lineRows) : null,
-    row && lineMain !== null ? h('div', { class: 'gbar' }, h('div', { class: 'rb-l' }, h('span', {}, `${main}, next 7 days — 80% range (bright: 50%)`), h('span', {}, 'median ' + fp(row.bands[7]?.p50))), rangeBar(row, 7, { level: lineMain, label: 'liquidation' })) : null,
-    hitRows.length ? h('h3', { style: 'margin-top:14px' }, 'If the line is hit — one liquidation') : null,
+    R.lines.length ? h('h3', { style: 'margin-top:14px' }, 'Deterministic boundary — the prices at which the health factor is exactly 1.00') : h('p', { class: 'note', style: 'margin-top:10px' }, 'Nothing here is priced off a coin on the board, so no price boundary is drawn. That is a gap in what this panel covers, not a finding of safety.'),
+    R.lines.length ? table(['If', 'Boundary', 'Away', 'Historical touch, 7 days ‡', '30 days ‡'], lineRows) : null,
+    R.lines.length ? h('p', { class: 'note muted', style: 'margin-top:6px' }, `The boundary is arithmetic on this block's balances: collateral and any debt in a market coin are repriced together, quantities and settings unchanged, no interest added. ‡ is history, not a forecast for this position: how often that one coin, at its present volatility, has traded that far from its price within the period${model.fittedFrom ? ` since ${model.fittedFrom.slice(0, 4)}` : ''}. It is not a liquidation probability — it knows nothing of how the coins move together, of the oracle, or of changes to the market's settings. * = further than anything measured.`) : null,
+    row && lineMain !== null ? h('div', { class: 'gbar' }, h('div', { class: 'rb-l' }, h('span', {}, `${main}, next 7 days — 80% range (bright: 50%)`), h('span', {}, 'median ' + fp(row.bands[7]?.p50))), rangeBar(row, 7, { level: lineMain, label: 'boundary' })) : null,
+    hitRows.length ? h('h3', { style: 'margin-top:14px' }, 'If the boundary is hit — one liquidation') : null,
     hitRows.length ? table(['Collateral taken', 'Debt repaid', 'Cost to you', 'Health factor after'], hitRows) : null,
-    tgtRows.length ? h('h3', { style: 'margin-top:14px' }, 'To move the line') : null,
-    tgtRows.length ? table(['Health factor', 'Repay', `or sell ${main || 'collateral'} and repay`, `${main || ''} line`.trim(), 'Within 30 days'], tgtRows) : null,
-    contrast.length ? h('p', { class: 'note', style: 'margin-top:12px' }, ...contrast) : null,
-    h('p', { class: 'note muted', style: 'margin-top:8px' }, `Health factor = Σ (collateral × price × the share that counts) ÷ debt; the market's own figure is ${P.chain.hf.toFixed(4)}. Prices are the lending market's oracle prices, which can sit a fraction of a percent from exchange prices. `,
-      `A liquidation repays the debt that brings the health factor back to ${P.liq.targetHf}; when a position has more than one collateral, the liquidator picks which to take. Odds are how often a level that far away, for a coin this volatile, has traded within the period${model.fittedFrom ? ` since ${model.fittedFrom.slice(0, 4)}` : ''} — ${c0 || 'the main coin'}'s for the first line; * = further than anything measured. "Together" means every market coin falls by the same share; selling counts no swap cost. `, age, '.')].filter(Boolean));
+    tgtRows.length ? h('h3', { style: 'margin-top:14px' }, 'To move the boundary — two different operations') : null,
+    tgtRows.length ? table(['Health factor', 'Repay with outside money', `${main || ''} boundary after`.trim(), `or sell ${main || 'collateral'} and repay`, `${main || ''} boundary after`.trim()], tgtRows) : null,
+    tgtRows.length ? h('p', { class: 'note muted', style: 'margin-top:6px' }, 'Both reach the same health factor today, but they leave different collateral and debt, so each has its own boundary afterwards (the two coincide only when every collateral is a market coin and the whole debt is in stablecoins). Repaying changes no settings. Selling collateral means withdrawing it first, and a withdrawal moves the wallet to the market\'s latest collateral settings — the sale is worked out under those. ',
+      unverified ? '† The latest settings could not be read: that figure is hypothetical arithmetic under the stored ones. ' : '', 'These are end states with no swap cost or slippage, not a previewed transaction: the lending market\'s own interface shows what it will accept.') : null,
+    h('p', { class: 'note', style: 'margin-top:12px' }, condText),
+    contrast.length ? h('p', { class: 'note', style: 'margin-top:8px' }, ...contrast) : null,
+    h('p', { class: 'note muted', style: 'margin-top:8px' }, `Health factor = Σ (collateral × price × the share that counts) ÷ debt; the market's own figure is ${P.chain.hf.toFixed(4)}. Prices are the lending market's oracle prices at ${asOf}${P.blockHash ? ' (' + P.blockHash.slice(0, 10) + '…)' : ''}, checked against each feed's last update and the board's exchange price. `,
+      `A liquidation repays the debt that brings the health factor back to ${P.liq.targetHf}; when a position has more than one collateral, the liquidator picks which to take.`),
+    scope].filter(Boolean));
+  return el;
+}
+function renderGuards() {
+  const box = $('guards'), bn = $('guardBanner'); if (!box) return;
+  if (!GUARDS.length) { box.replaceChildren(); bn.replaceChildren(); return; }
+  if (!isAddress(wallet)) {
+    const inp = h('input', { class: 'addr', type: 'text', placeholder: '0x… wallet address', 'aria-label': 'wallet address', autocomplete: 'off', spellcheck: 'false' }), msg = h('span', { class: 'note' });
+    const go = () => { const v = inp.value.trim(); if (isAddress(v)) setWallet(v); else msg.textContent = 'That is not a wallet address (0x followed by 40 characters).'; };
+    inp.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+    bn.replaceChildren();
+    box.replaceChildren(h('section', { class: 'card', id: 'guard' }, h('div', { class: 'gh' }, h('h2', {}, 'Position guard — ' + GUARDS.map(G => G.market).join(' · '))),
+      h('p', { class: 'note' }, 'Watch a borrowing position on these lending markets: the health factor, the prices at which it reaches 1.00, how often one coin has traded that far, what a liquidation would take and what moves the boundary. Read-only — nothing is signed and no wallet is connected.'),
+      h('div', { class: 'row' }, inp, h('button', { onclick: go }, 'Watch'), msg),
+      h('p', { class: 'note muted' }, 'The address is kept in this browser only and is sent to the public RPC endpoints of those chains to read the position — not to PrecisionTimer, and it is never written to the repository. The panel works only while this page is open: it is not a background alarm.')));
+    return;
+  }
+  const banners = [], cards = GUARDS.map((_, k) => guardCard(k, banners));
+  bn.replaceChildren(...banners); box.replaceChildren(...cards);
 }
 function startGuard() {
-  if (!G) return; renderGuard(); loadGuard();
-  setInterval(() => { if (document.visibilityState === 'visible') loadGuard(); }, Math.max(20, G.refreshSeconds || 60) * 1e3);
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') loadGuard(); });
+  if (!GUARDS.length) return; renderGuards(); GUARDS.forEach((_, k) => loadGuard(k));
+  const every = Math.max(20, Math.min(...GUARDS.map(G => G.refreshSeconds || 60)));
+  setInterval(() => { if (document.visibilityState === 'visible') GUARDS.forEach((_, k) => loadGuard(k)); }, every * 1e3);
+  // staleness is a function of the clock, not of a reply arriving: re-judge the snapshot even when nothing answers
+  setInterval(() => { if (document.visibilityState === 'visible' && isAddress(wallet)) renderGuards(); }, 15e3);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { renderGuards(); GUARDS.forEach((_, k) => loadGuard(k)); } });
 }
 
 function render() {
-  renderHead(); renderBriefing(); renderGuard(); renderMarket(); renderMine(); renderDetail(); renderBoard(); renderEvents(); renderScore();
+  renderHead(); renderBriefing(); renderGuards(); renderMarket(); renderMine(); renderDetail(); renderBoard(); renderEvents(); renderScore();
   $('foot').textContent = `PrecisionTimer ${board.version} · decisions use closed daily candles only; live prices are for distance and display · data: ${board.source || 'Binance spot'} · not financial advice`;
 }
 startGuard();

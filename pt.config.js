@@ -62,21 +62,44 @@ export default {
   // scan alerts when the 30-day probability rises above alerts.touchProb30 or the level is crossed.
   watch: [],
 
-  // ── Position guard (a panel on the page; the scan never touches it) ────────────────────────────
-  // Reads one wallet's borrowing position straight from the chain in your browser — read-only, nothing is signed —
-  // and shows the health factor, the liquidation line, how often a line that far away has traded, what a
-  // liquidation would take and what moves the line (engine/aave4.js reads, engine/position.js does the sums).
+  // ── Position guard (panels on the page; the scan never touches them) ───────────────────────────
+  // Reads one wallet's borrowing positions straight from the chain in your browser — read-only, nothing is signed —
+  // and shows the health factor, the prices at which it reaches 1.00, how often one coin has traded that far, what
+  // a liquidation would take and what moves the boundary (engine/aave4.js reads, engine/position.js does the sums).
   // The wallet address is typed on the page and kept in that browser only. Do NOT put it in this file:
-  // this repository is public. Remove the whole `position` block to hide the panel.
-  position: {
-    market: 'Aave v4 · Avalanche',
-    spoke: '0x435272ceff93a1e657e8abfdf0a13e95900a3a56',          // the lending market's contract (public, the same for every user)
-    rpc: ['https://api.avax.network/ext/bc/C/rpc', 'https://avalanche-c-chain-rpc.publicnode.com'],   // public endpoints, tried in order
-    coins: { 'WETH.e': 'ETH', WAVAX: 'AVAX', 'BTC.b': 'BTC' },    // market token → board ticker; any other token is treated as a stablecoin (flat)
-    targets: [1.25, 1.5, 2],                                       // health factors the "to move the line" table is worked out for
-    status: { warning: 0.10, serious: 0.25, critical: 0.50 },      // colour of the panel: odds that the line trades within 7 days
-    refreshSeconds: 60,                                            // how often the open page re-reads the chain
-  },
+  // this repository is public. One entry per lending market; remove an entry to hide its panel.
+  //   chainId   the chain the market is on — an endpoint answering for another chain is refused
+  //   coins     market token → board ticker. Repriced in every scenario, as collateral AND as debt.
+  //   stable    tokens counted as a fixed number of dollars. A token in NEITHER list is unsupported: it is shown,
+  //             and the assessment is marked incomplete — it is never assumed to hold its value.
+  //   max…Seconds / oracleTolerance   when a snapshot stops counting as current (engine/position.js → assess):
+  //             the endpoint's newest block and the last successful read must be this recent; each market coin's
+  //             price feed must have updated within maxOracleAgeSeconds (26 h covers the longest standard feed
+  //             heartbeat) and its oracle price must sit within oracleTolerance of the board's exchange price.
+  position: [
+    {
+      market: 'Aave v4 · Avalanche', chainId: 43114,
+      spoke: '0x435272ceff93a1e657e8abfdf0a13e95900a3a56',          // the lending market's contract (public, the same for every user)
+      rpc: ['https://api.avax.network/ext/bc/C/rpc', 'https://avalanche-c-chain-rpc.publicnode.com'],   // public endpoints, tried in order — a read never mixes two of them
+      coins: { 'WETH.e': 'ETH', WAVAX: 'AVAX', 'BTC.b': 'BTC' },
+      stable: ['USDC', 'USDt'],
+      targets: [1.25, 1.5, 2],                                       // health factors the "to move the boundary" table is worked out for
+      status: { warning: 0.10, serious: 0.25, critical: 0.50 },      // colour of the panel: how often the first boundary's coin has traded that far within 7 days
+      refreshSeconds: 60,                                            // how often the open, visible page re-reads the chain — it is not a background alarm
+      maxBlockAgeSeconds: 120, maxReadAgeSeconds: 180, maxOracleAgeSeconds: 93600, oracleTolerance: 0.025,
+    },
+    {
+      market: 'Aave v4 · Ethereum', chainId: 1,
+      spoke: '0x94e7a5dcbe816e498b89ab752661904e2f56c485',
+      rpc: ['https://ethereum-rpc.publicnode.com', 'https://eth.drpc.org'],
+      coins: { WETH: 'ETH', LINK: 'LINK', WBTC: 'BTC', cbBTC: 'BTC', AAVE: 'AAVE' },
+      stable: ['USDC', 'USDT'],
+      targets: [1.25, 1.5, 2],
+      status: { warning: 0.10, serious: 0.25, critical: 0.50 },
+      refreshSeconds: 60,
+      maxBlockAgeSeconds: 120, maxReadAgeSeconds: 180, maxOracleAgeSeconds: 93600, oracleTolerance: 0.025,
+    },
+  ],
 
   // ── Alerts (Telegram, optional — see README) ───────────────────────────────────────────────────
   alerts: {
