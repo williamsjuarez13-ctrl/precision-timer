@@ -78,6 +78,7 @@ footer{color:var(--txt3);font-size:12px;margin-top:22px}
     <div class="logo">Precision<span>Timer</span><small id="ver">v13 · measured</small></div>
     <span class="sp"></span>
     <span class="chip" id="age"><span class="dot"></span><span>loading…</span></span>
+    <span class="chip" id="deliv" title="Whether alerts are reaching you (delivery.json, written by the scan)"><span class="dot"></span><span>alerts…</span></span>
     <a class="chip" href="classic.html">Classic dashboard</a>
   </header>
   <div id="banners"></div>
@@ -121,7 +122,7 @@ function showTip(ev, title, rows) { tip.replaceChildren(h('b', {}, title), ...ro
 const hideTip = () => { tip.hidden = true; };
 const hover = (el, title, rows) => { el.addEventListener('pointermove', e => showTip(e, typeof title === 'function' ? title() : title, typeof rows === 'function' ? rows() : rows)); el.addEventListener('pointerleave', hideTip); return el; };
 
-let board = null, card = null, alerts = null, scanState = null, scanBoard = null, source = '', selected = null, filter = 'all';
+let board = null, card = null, alerts = null, delivery = null, scanState = null, scanBoard = null, source = '', selected = null, filter = 'all';
 const all = () => [...board.rows, ...(board.extra || [])];
 const rowOf = sym => all().find(r => r.sym === sym);
 
@@ -149,6 +150,7 @@ async function load() {
   source = board === live ? (scan ? `prices on demand · scan ran ${ago(scan.generatedAt)}` : 'computed on demand') : 'scan';
   try { card = await getJson(`${base}/scorecard.json${bust}`); } catch { card = null; }
   try { alerts = await getJson(`${base}/alerts.json${bust}`); } catch { alerts = null; }
+  try { delivery = await getJson(`${base}/delivery.json${bust}`); } catch { delivery = null; }
   try { scanState = await getJson(`${base}/state.json${bust}`); } catch { scanState = null; }
   // What was ISSUED is the record (engine/issued.js). The scan's board and the on-demand endpoint both carry it; a
   // board that does not (an older endpoint, a local folder) gets the published book laid over it here when the book
@@ -177,6 +179,13 @@ function renderHead() {
   const unlogged = loggedDay && loggedDay < board.asOf && closeAgeH > 8;
   if (!scanBoard || scanAgeH > 26 || unlogged) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, !scanBoard ? 'The scan has not run yet. ' : `The scan is behind (last run ${ago(scanBoard.generatedAt)}${loggedDay ? ', last close logged ' + loggedDay : ''}). `), 'The board itself is current (computed on demand), but closes are not being logged, scored or alerted until it runs. Check GitHub → Actions → "PrecisionTimer scan".')));
   if (scanState && scanState.lastError) B.push(h('div', { class: 'alert critical' }, h('span', {}, '✕'), h('span', {}, h('b', {}, 'The last scan failed. '), `${scanState.lastError.at.slice(0, 16).replace('T', ' ')} UTC — ${scanState.lastError.message}. Nothing is being logged or alerted until it is fixed (GitHub → Actions → "PrecisionTimer scan").`)));
+  // delivery health: are alerts reaching anyone? (engine/outbox.js → health; null = written by a scan from before the outbox)
+  const D = delivery, dAgeH = D ? (Date.now() - Date.parse(D.checkedAt)) / 3600e3 : null;
+  const dSt = !D ? ['warning', 'Alerts: delivery not recorded'] : dAgeH > 3 ? ['warning', `Alerts: state unknown (last checked ${ago(D.checkedAt)})`]
+    : D.status === 'no-channel' ? ['warning', 'Alerts: this page only — no channel set up'] : D.status === 'failing' ? ['critical', `Alerts NOT reaching you${D.waiting ? ` (${D.waiting} waiting)` : ''}`]
+    : D.status === 'degraded' ? ['warning', D.waiting ? `Alerts: ${D.waiting} waiting to be sent` : 'Alerts: delivered after a retry'] : ['good', `Alerts delivered${D.lastDeliveredAt ? ' · last ' + ago(D.lastDeliveredAt) : ''}`];
+  $('deliv').className = 'chip st-' + dSt[0]; $('deliv').lastChild.textContent = dSt[1];
+  if (D && D.status === 'failing') B.push(h('div', { class: 'alert critical' }, h('span', {}, '✕'), h('span', {}, h('b', {}, 'Alerts are not being delivered. '), `${D.failed7d ? D.failed7d + ' alert(s) failed in the last 7 days. ' : ''}${D.waiting ? D.waiting + ' waiting, the oldest for ' + (D.oldestWaitingSeconds / 3600).toFixed(1) + ' h. ' : ''}${D.lastError ? `Last error (${String(D.lastError.at).slice(0, 16).replace('T', ' ')} UTC): ${D.lastError.detail || D.lastError.outcome}. ` : ''}Do not count on being told about a change: read it here.`)));
   // issued record vs replay: say which one the signals below are
   const I = board.issued, utc = t => (t ? String(t).slice(0, 16).replace('T', ' ') + ' UTC' : '—');
   if (!I) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Replay, not an issued signal. '), `No issued record could be read for the close of ${board.asOf}. The signals below are what today's rules give when the past is replayed; they have not been published or logged, and the words BUY / SELL compare with that replay, not with anything you were told.`)));
@@ -329,7 +338,11 @@ function renderEvents() {
   if (board.market.gate === 'OFF' && board.events.length) kids.push(h('p', { class: 'note' }, 'The exposure gate is OFF — these are relative-strength facts, not a reason to add risk.'));
   if (card && card.recentEvents && card.recentEvents.length) kids.push(h('details', { style: 'margin-top:10px' }, h('summary', {}, `Logged events and how they ended (${card.recentEvents.length} most recent)`),
     h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Day · coin'), h('th', {}, 'Event'), h('th', {}, 'Outcome'), h('th', {}, 'R'))), h('tbody', {}, card.recentEvents.map(e => h('tr', {}, h('td', {}, e.day.slice(5) + ' ', h('b', {}, e.sym)), h('td', {}, `${e.event.toLowerCase()} · ${e.tier}`), h('td', {}, e.outcome), h('td', { class: 'mono' }, e.R === null ? '—' : (e.R >= 0 ? '+' : '') + e.R.toFixed(2)))))))));
-  if (alerts && alerts.length) kids.push(h('details', { style: 'margin-top:10px' }, h('summary', {}, `Alerts sent (${alerts.length})`), ...alerts.slice(-12).reverse().map(a => h('pre', {}, `${a.at.slice(0, 16).replace('T', ' ')} UTC${a.delivered === false ? ' — TELEGRAM FAILED' : ''}\n${a.text}`))));
+  // every alert decided, with what happened to it: delivered (and how long after it was decided), still waiting, failed,
+  // shown here only — or, for alerts from before deliveries were recorded, exactly that
+  const hm = t => String(t).slice(11, 16), dState = a => !('state' in a) ? (a.delivered === false ? 'NOT DELIVERED' : 'delivery not recorded') : a.state === 'delivered' ? `delivered ${hm(a.deliveredAt)} UTC (${Math.max(0, Math.round((Date.parse(a.deliveredAt) - Date.parse(a.at)) / 60e3))} min after it was decided${a.attempts > 1 ? ', attempt ' + a.attempts : ''}${a.possibleDuplicate ? ', may have arrived twice' : ''})`
+    : a.state === 'page-only' ? 'shown here only (no channel set up)' : a.state === 'failed' ? `NOT DELIVERED — ${a.failure || 'failed'}` : `NOT DELIVERED YET — ${a.state}, ${a.attempts} attempt(s)`;
+  if (alerts && alerts.length) kids.push(h('details', { style: 'margin-top:10px' }, h('summary', {}, `Alerts (${alerts.length})${alerts.some(a => 'state' in a && a.delivered === false) ? ' — some not delivered' : ''}`), ...alerts.slice(-12).reverse().map(a => h('pre', {}, `${a.at.slice(0, 16).replace('T', ' ')} UTC — ${dState(a)}${a.decisionClose ? ` · about the close of ${String(new Date(Date.parse(a.decisionClose) - 864e5).toISOString()).slice(0, 10)}` : ''}\n${a.text}`))));
   $('events').replaceChildren(...kids);
 }
 
@@ -409,7 +422,10 @@ function renderBriefing() {
   const caps = syms.map(sym => sigs[sym].record && sigs[sym].record.capture).filter(c => c && c.rallyShare !== null && c.fallShare !== null);
   const span = k => { const v = caps.map(c => Math.round(c[k] * 100)); return Math.min(...v) === Math.max(...v) ? v[0] + '%' : `${Math.min(...v)}–${Math.max(...v)}%`; };
   const capText = caps.length ? `: over its history it caught a median ${span('rallyShare')} of each big rally (by coin) and took ${span('fallShare')} of each big fall.` : '.';
-  const I = board.issued, stamp = !I ? 'Replay under today\'s rules — not issued.' : I.source === 'issued' ? `Issued ${I.firstPublishedAt || (I.meta && I.meta.issuedAt) ? 'at ' + String(I.firstPublishedAt || I.meta.issuedAt).slice(0, 16).replace('T', ' ') + ' UTC' : 'record'}${I.meta && I.meta.engine ? ' · engine ' + I.meta.engine : I.meta && I.meta.adopted ? ' · adopted from the ' + I.meta.adopted : ''}${I.inputHash ? ' · inputs ' + I.inputHash.slice(0, 8) : ''}.` : I.source === 'provisional' ? `Provisional — the record is issued through ${I.lastIssued}.` : `Replay — the issued record ends at ${I.day}.`;
+  const I = board.issued, when = t => (t ? String(t).slice(0, 16).replace('T', ' ') + ' UTC' : 'time not recorded'), M = (I && I.meta) || {};
+  const stamp = !I ? 'Replay under today\'s rules — not issued.'
+    : I.source === 'issued' ? (M.adopted ? `Issued record, adopted from the ${M.adopted} when engine ${M.engine || '?'} took over (${when(I.firstPublishedAt)}).` : `Issued ${when(M.issuedAt || I.firstPublishedAt)}${M.late ? ' — late' : ''} · engine ${M.engine || '?'}${I.inputHash ? ' · inputs ' + I.inputHash.slice(0, 8) : ''}.`)
+    : I.source === 'provisional' ? `Provisional — the record is issued through ${I.lastIssued}.` : `Replay — the issued record ends at ${I.day}.`;
   $('briefing').replaceChildren(h('h2', {}, 'Daily briefing — close of ' + board.asOf),
     h('p', { class: 'note', style: 'margin-bottom:6px' }, h('b', {}, stamp), ' Each word (BUY, HOLD, SELL…) compares this close with the target issued at the close before.'),
     h('p', { class: 'note', style: 'margin-bottom:10px' }, changed.length ? h('b', {}, `Changed today: ${changed.map(sym => `${sym} ${sigs[sym].action}`).join(', ')}. `) : 'No changes at this close. ',

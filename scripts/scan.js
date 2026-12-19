@@ -7,7 +7,12 @@
 // close, freeze today's forecasts into the ledger → score every forecast that has matured → work out
 // which alerts are due → write board.json / scorecard.json / alerts.json / state.json / ledger.jsonl.
 // Telegram is optional (TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID); without it alerts still land in
-// alerts.json and show on the page.
+// alerts.json and show on the page — marked "page only", and the page says no channel is configured.
+//
+// Alerts go through the OUTBOX (engine/outbox.js): each one is written to outbox.json when it is decided, before
+// anything else is written and before anything is sent; every attempt is recorded before and after. With --no-deliver
+// the scan only decides and writes (the Action then pushes the data branch and runs scripts/deliver.js, so that an
+// alert never goes out before the record it refers to is public). Without it, delivery happens here, last.
 //
 // Failure is loud by design: incomplete data, a stale candle or any exception exits non-zero (the
 // Action run goes red), sends a Telegram message if configured, and leaves the previous board in
@@ -21,6 +26,7 @@ import { indexAt } from '../engine/board.js';
 import { fetchBoard } from '../engine/live.js';
 import { entriesFor, scoreDue, scorecard } from '../engine/ledger.js';
 import { adoptBook, advanceBook, applyIssued, nextFor } from '../engine/issued.js';
+import { emptyOutbox, enqueue, recover, deliver, health, feedOf, markPublished } from '../engine/outbox.js';
 import { DETECTORS } from '../engine/detectors.js';
 import { makeClient } from '../engine/data.js';
 
@@ -33,6 +39,24 @@ export function fmtPrice(p) {
   return a >= 1000 ? p.toLocaleString('en-US', { maximumFractionDigits: 0 }) : a >= 100 ? p.toFixed(1) : a >= 1 ? p.toFixed(2) : a >= 0.01 ? p.toFixed(4) : p.toPrecision(3);
 }
 const readJson = (f, dflt) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return dflt; } };
+// A file is replaced whole or not at all: written beside itself, then renamed over the old one.
+export const writeAtomic = (f, text) => { const tmp = `${f}.tmp-${process.pid}`; fs.writeFileSync(tmp, text); fs.renameSync(tmp, f); };
+// alerts.json = what the page lists: records from before the outbox existed (kept exactly as they were published —
+// they say nothing about delivery, and nothing is added to them) followed by the outbox's own feed.
+export function writeDelivery(dataDir, box, now, channel) {
+  const F = n => path.join(dataDir, n), ids = new Set(box.records.map(r => r.id));
+  const legacy = readJson(F('alerts.json'), []).filter(a => !('state' in a) && !ids.has(a.id));
+  writeAtomic(F('alerts.json'), JSON.stringify(legacy.concat(feedOf(box)).slice(-200)));
+  const h = health(box, now, { channel }); writeAtomic(F('delivery.json'), JSON.stringify(h)); return h;
+}
+// Send what is due, persisting the outbox around every provider call.
+export async function deliverOutbox({ dataDir, notify, now = () => Date.now(), publishedAt = null, log = () => {} }) {
+  const f = path.join(dataDir, 'outbox.json'), box = readJson(f, null) || emptyOutbox(), persist = () => writeAtomic(f, JSON.stringify(box));
+  const channel = notify ? 'telegram' : 'none';
+  recover(box, now()); if (publishedAt) markPublished(box, publishedAt); persist();
+  const results = notify ? await deliver(box, { send: notify, persist, now, log }) : [];
+  return { results, health: writeDelivery(dataDir, box, now(), channel) };
+}
 const readLines = f => { try { return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { return []; } };
 const sha = x => crypto.createHash('sha256').update(typeof x === 'string' ? x : JSON.stringify(x)).digest('hex');
 // What produced a decision: the engine version (and commit, when the Action provides it), and hashes of the rules and
@@ -114,7 +138,12 @@ function heartbeatText(board, card, model, state) {
 }
 
 /* ───────── the run ───────── */
-export async function runScan({ client, now = Date.now(), dataDir, config, model, notify = null, log = () => {}, fallbackBoard = null }) {
+// deliverNow: false = decide and write only (scripts/deliver.js sends afterwards). channel: 'telegram' | 'none' — given
+// explicitly when notify is not passed but a channel exists (the --no-deliver run of the Action).
+export async function runScan({ client, now: nowArg, dataDir, config, model, notify = null, log = () => {}, fallbackBoard = null, deliverNow = true, channel = notify ? 'telegram' : 'none', clock = null }) {
+  // `now` is the moment this run decides at. Delivery is stamped by the clock as it happens: the real one, unless the
+  // caller fixed the time (tests, replays), in which case the fixed time is used throughout.
+  const now = nowArg ?? Date.now(), tick = clock || (nowArg === undefined ? () => Date.now() : () => now);
   // 1–3. candles → board (engine/live.js; the on-demand endpoint runs the very same function).
   // If this host cannot reach the exchange at all, take the board from the deployed endpoint instead
   // (same engine, same model) and fetch only the few candle series that scoring needs, via the proxy.
@@ -206,20 +235,26 @@ export async function runScan({ client, now = Date.now(), dataDir, config, model
   // 5. alerts
   state.runs = (state.runs || 0) + 1;
   const A = config.alerts || {}, alerts = [], rows = new Map([...board.rows, ...(board.extra || [])].map(r => [r.sym, r]));
-  const push = (id, kind, title, text) => { if (!state.sent.includes(id)) { alerts.push({ id, at: new Date(now).toISOString(), kind, title, text }); state.sent.push(id); } };
+  // The outbox: an alert is ON RECORD from here, under a stable id, before anything else is written or sent. state.sent
+  // is the list the scan kept before the outbox existed: its ids are honoured (never sent again) and it is no longer
+  // added to.
+  const boxFile = F('outbox.json'), box = readJson(boxFile, null) || emptyOutbox(), legacySent = new Set(state.sent || []);
+  recover(box, now);
+  const closeIso = board.asOfCloseTime, closeOf = d => new Date(tOf(d) + DAY).toISOString();
+  const push = (id, kind, title, text, decisionClose = null) => { if (legacySent.has(id)) return; const rec = enqueue(box, { id, kind, title, text, decisionClose }, now, { channel }); if (rec) alerts.push(rec); };
   if (newDay) {
     if (A.gateFlip) for (const g of gateFlips) push(`gate|${g.day}`, 'gate', `Exposure gate ${g.gateTo ? 'ON' : 'OFF'}${g.late ? ' (issued late)' : ''}`,
-      g.late ? `EXPOSURE GATE ${g.gateTo ? 'ON' : 'OFF'} at the ${g.day} close — issued late, at ${nowIso.slice(0, 16).replace('T', ' ')} UTC: no scan had issued that close.` : gateText(board, model));
+      g.late ? `EXPOSURE GATE ${g.gateTo ? 'ON' : 'OFF'} at the ${g.day} close — issued late, at ${nowIso.slice(0, 16).replace('T', ' ')} UTC: no scan had issued that close.` : gateText(board, model), closeOf(g.day));
     // heads-up on the first ON reading that still has to be confirmed (BTC under its 200-day EMA)
     if (A.gateFlip && !gateFlips.some(g => g.day === board.asOf) && board.market.confirm && board.market.confirm.waiting && board.market.confirm.have === 1) push(`pending|${board.asOf}`, 'gate', 'Gate reading ON — not confirmed yet',
-      [`The market trend reached ${board.market.trend}/3 at the ${board.asOf} close, but BTC is under its 200-day EMA, so the gate needs ${board.market.confirm.need} such closes in a row before it turns ON. This was close 1.`, '', 'No change to any signal yet.'].join('\n'));
+      [`The market trend reached ${board.market.trend}/3 at the ${board.asOf} close, but BTC is under its 200-day EMA, so the gate needs ${board.market.confirm.need} such closes in a row before it turns ON. This was close 1.`, '', 'No change to any signal yet.'].join('\n'), closeIso);
     const changed = Object.entries(board.signals || {}).filter(([, s]) => s.changedToday);
     if (A.signalChange && changed.length) push(`signal|${board.asOf}`, 'signal', `${changed.map(([sym, s]) => `${sym} ${s.action}`).join(', ')}`,
-      [`SIGNAL CHANGE at the ${board.asOf} close`, ...briefingLines(board).filter(l => l.startsWith('▶')).map(l => l.slice(2)), '', `Market trend ${board.market.trend}/3, gate ${board.market.gate}.`].join('\n'));
+      [`SIGNAL CHANGE at the ${board.asOf} close`, ...briefingLines(board).filter(l => l.startsWith('▶')).map(l => l.slice(2)), '', `Market trend ${board.market.trend}/3, gate ${board.market.gate}.`].join('\n'), closeIso);
     for (const lc of lateChanges) push(`signal|${lc.day}`, 'signal', `${lc.changes.map(c => `${c.sym} ${c.action}`).join(', ')} (issued late)`,
-      [`SIGNAL CHANGE at the ${lc.day} close — issued late, at ${nowIso.slice(0, 16).replace('T', ' ')} UTC: no scan had issued that close.`, ...lc.changes.map(c => `${c.sym}: ${c.action} — ${Math.round(c.from * 100)}% → ${Math.round(c.to * 100)}%`)].join('\n'));
+      [`SIGNAL CHANGE at the ${lc.day} close — issued late, at ${nowIso.slice(0, 16).replace('T', ' ')} UTC: no scan had issued that close.`, ...lc.changes.map(c => `${c.sym}: ${c.action} — ${Math.round(c.from * 100)}% → ${Math.round(c.to * 100)}%`)].join('\n'), closeOf(lc.day));
     const evs = board.events.filter(e => (A.events?.[e.event] || []).includes(e.tier));
-    if (evs.length) push(`events|${board.asOf}`, 'event', `${evs.length} event${evs.length > 1 ? 's' : ''}: ${evs.slice(0, 4).map(e => e.sym).join(', ')}${evs.length > 4 ? '…' : ''}`, eventsDigest(evs, board, model));
+    if (evs.length) push(`events|${board.asOf}`, 'event', `${evs.length} event${evs.length > 1 ? 's' : ''}: ${evs.slice(0, 4).map(e => e.sym).join(', ')}${evs.length > 4 ? '…' : ''}`, eventsDigest(evs, board, model), closeIso);
     // a holding's tier change is only reported once it has held for two closes (ranks near a boundary flap)
     state.tierPending = state.tierPending || {};
     for (const s of board.holdings) { const r = rows.get(s); if (!r) continue; const was = state.tiers[s];
@@ -229,7 +264,7 @@ export async function runScan({ client, now = Date.now(), dataDir, config, model
       if (state.tierPending[s].days < 2) continue;
       delete state.tierPending[s]; state.tiers[s] = r.tier;
       if (A.holdingsTier) { const q = model.rank.horizons[30].test.quintileExcess;
-        push(`tier|${board.asOf}|${s}`, 'tier', `${s}: ${was} → ${r.tier}`, `${s} moved from ${was} to ${r.tier} (rank #${r.rank}/${board.rows.length}) and held there for two closes.\nSince ${model.split}, 30 days later the best fifth of the rank averaged ${sg(q[4])} vs the market and the worst fifth ${sg(q[0])}.`); } }
+        push(`tier|${board.asOf}|${s}`, 'tier', `${s}: ${was} → ${r.tier}`, `${s} moved from ${was} to ${r.tier} (rank #${r.rank}/${board.rows.length}) and held there for two closes.\nSince ${model.split}, 30 days later the best fifth of the rank averaged ${sg(q[4])} vs the market and the worst fifth ${sg(q[0])}.`, closeIso); } }
     state.gate = board.market.gate;   // kept for older readers; the gate itself lives in issued.json
     state.lastLedgerDay = board.asOf;
   }
@@ -246,30 +281,42 @@ export async function runScan({ client, now = Date.now(), dataDir, config, model
   for (const s of must) { const p = rows.get(s)?.price ?? live[s]; if (p > 0) state.lastPrice[s] = p; }
   const today = isoDay(now), hour = new Date(now).getUTCHours();
   if (A.heartbeatHourUTC !== undefined && hour >= A.heartbeatHourUTC && state.lastHeartbeatDay !== today) { state.lastHeartbeatDay = today; push(`heartbeat|${today}`, 'heartbeat', 'Daily summary', heartbeatText(board, card, model, state)); }
-  state.sent = state.sent.slice(-600); state.lastRunAt = new Date(now).toISOString(); state.lastError = null;
+  state.sent = (state.sent || []).slice(-600); state.lastRunAt = new Date(now).toISOString(); state.lastError = null;
 
-  // 6. deliver, then write (state last, so a crash before this point re-sends rather than loses)
-  let delivered = 0;
-  if (notify) for (const a of alerts) { try { await notify(a.text); a.delivered = true; delivered++; } catch (e) { a.delivered = false; a.deliveryError = e.message; log('telegram failed: ' + e.message); } }
-  const feed = readJson(F('alerts.json'), []).concat(alerts).slice(-200);
+  // 6. write, then deliver. Order matters:
+  //   outbox first — an alert that was decided is on record before the state that would stop it being decided again
+  //   (the book, the ledger). A run that dies after this line re-decides the same close and enqueues the same ids:
+  //   no duplicate, no loss;
+  //   then the ledger, the board, the book and the rest, each file replaced whole;
+  //   delivery last (or left to scripts/deliver.js), recording each attempt before and after the provider is called.
+  writeAtomic(boxFile, JSON.stringify(box));
   if (append.length) fs.appendFileSync(F('ledger.jsonl'), append.map(l => JSON.stringify(l)).join('\n') + '\n');
-  fs.writeFileSync(F('board.json'), JSON.stringify(board));
-  fs.writeFileSync(F('issued.json'), JSON.stringify({ schema: 1, book, decision, corrections: corrections.slice(-50) }));
-  fs.writeFileSync(F('scorecard.json'), JSON.stringify({ updatedAt: new Date(now).toISOString(), modelFittedThrough: model.fittedThrough, ...card }));
-  fs.writeFileSync(F('alerts.json'), JSON.stringify(feed));
-  fs.writeFileSync(F('state.json'), JSON.stringify(state));
-  fs.writeFileSync(F('vercel.json'), JSON.stringify({ git: { deploymentEnabled: false } }));     // this branch is data, not a site
-  fs.writeFileSync(F('README.md'), `PrecisionTimer data branch — written by the hourly scan (scripts/scan.js). Do not edit by hand.\n\n- board.json — latest board (its signals and gate are the issued ones; board.replay is what today's rules replayed)\n- issued.json — the issued book: the last close decided, the gate, each coin's target and tranche, and the candidate set and input hash of that decision\n- ledger.jsonl — every frozen forecast and its score (append-only)\n- scorecard.json — the ledger, aggregated\n- alerts.json — last 200 alerts\n- state.json — scan bookkeeping\n`);
-  return { asOf: board.asOf, members: board.rows.length, gate: board.market.gate, trend: board.market.trend, newDay, ledgerAdded: append.length - scores.length, scored: scores.length, alerts: alerts.length, delivered, failed: failed.length, source: client.source, issued: book.day, issuedLate: lateChanges.length, frozenUniverse: frozen };
+  writeAtomic(F('board.json'), JSON.stringify(board));
+  writeAtomic(F('issued.json'), JSON.stringify({ schema: 1, book, decision, corrections: corrections.slice(-50) }));
+  writeAtomic(F('scorecard.json'), JSON.stringify({ updatedAt: new Date(now).toISOString(), modelFittedThrough: model.fittedThrough, ...card }));
+  writeAtomic(F('state.json'), JSON.stringify(state));
+  writeAtomic(F('vercel.json'), JSON.stringify({ git: { deploymentEnabled: false } }));     // this branch is data, not a site
+  writeAtomic(F('README.md'), `PrecisionTimer data branch — written by the hourly scan (scripts/scan.js). Do not edit by hand.\n\n- board.json — latest board (its signals and gate are the issued ones; board.replay is what today's rules replayed)\n- issued.json — the issued book: the last close decided, the gate, each coin's target and tranche, and the candidate set and input hash of that decision\n- ledger.jsonl — every frozen forecast and its score (append-only)\n- scorecard.json — the ledger, aggregated\n- outbox.json — every alert decided, with each delivery attempt and its outcome\n- alerts.json — last 200 alerts as the page lists them (state of delivery included)\n- delivery.json — delivery health\n- state.json — scan bookkeeping\n`);
+  let dh = writeDelivery(dataDir, box, now, channel), delivered = 0;
+  if (deliverNow && notify) { const out = await deliverOutbox({ dataDir, notify, now: tick, log }); dh = out.health; delivered = out.results.filter(x => x.outcome === 'accepted').length; }
+  return { asOf: board.asOf, members: board.rows.length, gate: board.market.gate, trend: board.market.trend, newDay, ledgerAdded: append.length - scores.length, scored: scores.length, alerts: alerts.length, delivered, delivery: dh.status, waiting: dh.waiting, failed: failed.length, source: client.source, issued: book.day, issuedLate: lateChanges.length, frozenUniverse: frozen };
 }
 
-export function telegramNotifier(token, chatId) {
+// One provider call per message part (engine/outbox.js splits long texts and resumes after the last confirmed part).
+// Resolves only when Telegram CONFIRMED the message ({ ok: true, result.message_id }). Throws otherwise; .definite is
+// true when Telegram answered with a refusal (4xx: nothing was delivered), and absent when the outcome is unknown
+// (timeout, connection lost, 5xx) — the message may or may not have gone out.
+export function telegramNotifier(token, chatId, { fetchImpl = fetch, timeoutMs = 15000 } = {}) {
   return async text => {
-    for (let i = 0; i < text.length; i += 3900) {
-      const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, { method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ chat_id: chatId, text: text.slice(i, i + 3900), disable_web_page_preview: true }) });
-      if (!res.ok) throw new Error(`Telegram HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
-    }
+    let res;
+    try { res = await fetchImpl(`https://api.telegram.org/bot${token}/sendMessage`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }), signal: AbortSignal.timeout(timeoutMs) }); }
+    catch (e) { throw new Error(`Telegram: no answer (${e && e.name === 'TimeoutError' ? 'timed out after ' + timeoutMs / 1000 + ' s' : (e && e.message) || e})`); }
+    let body = null; try { body = await res.json(); } catch { body = null; }
+    if (res.ok && body && body.ok === true) return { providerId: body.result && body.result.message_id };
+    const err = new Error(`Telegram HTTP ${res.status}${body && body.description ? ': ' + String(body.description).slice(0, 160) : ''}`);
+    if (res.status >= 400 && res.status < 500) err.definite = true;
+    throw err;
   };
 }
 
@@ -279,16 +326,19 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const argv = process.argv.slice(2), opt = n => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : null; };
   const dataDir = path.resolve(opt('--data-dir') || path.join(ROOT, 'data'));
   const { TELEGRAM_BOT_TOKEN: tok, TELEGRAM_CHAT_ID: chat } = process.env;
-  const notify = tok && chat ? telegramNotifier(tok, chat) : null;
+  const notify = tok && chat ? telegramNotifier(tok, chat) : null, deliverNow = !argv.includes('--no-deliver'), channel = notify ? 'telegram' : 'none';
   try {
     const [{ default: config }, { default: model }] = await Promise.all([import('../pt.config.js'), import('../model/model.js')]);
     const fallbackBoard = config.data.boardEndpoint ? async () => { const r = await fetch(config.data.boardEndpoint); if (!r.ok) throw new Error('board endpoint HTTP ' + r.status); return r.json(); } : null;
-    const out = await runScan({ client: makeClient(config.data), dataDir, config, model, notify, fallbackBoard, log: m => console.error(m) });
-    console.log(JSON.stringify({ ok: true, telegram: !!notify, ...out }));
+    const out = await runScan({ client: makeClient(config.data), dataDir, config, model, notify, fallbackBoard, deliverNow, channel, log: m => console.error(m) });
+    console.log(JSON.stringify({ ok: true, telegram: !!notify, deliverNow, ...out }));
   } catch (e) {
     console.error('SCAN FAILED:', e.stack || e.message);
-    try { fs.mkdirSync(dataDir, { recursive: true }); const f = path.join(dataDir, 'state.json'), st = readJson(f, {}); st.lastError = { at: new Date().toISOString(), message: e.message }; fs.writeFileSync(f, JSON.stringify(st)); } catch { /* nothing more we can do */ }
-    if (notify) { try { await notify(`PrecisionTimer scan FAILED: ${e.message}\nThe board is not updating until this is fixed (GitHub → Actions → PrecisionTimer scan).`); } catch { /* already failing */ } }
+    try { fs.mkdirSync(dataDir, { recursive: true }); const f = path.join(dataDir, 'state.json'), st = readJson(f, {}); st.lastError = { at: new Date().toISOString(), message: e.message }; writeAtomic(f, JSON.stringify(st)); } catch { /* nothing more we can do */ }
+    // the failure notice goes through the outbox like any alert: one per hour at most, recorded, retried
+    try { const f = path.join(dataDir, 'outbox.json'), box = readJson(f, null) || emptyOutbox(), now = Date.now();
+      enqueue(box, { id: `failure|${new Date(now).toISOString().slice(0, 13)}`, kind: 'failure', title: 'Scan failed', text: `PrecisionTimer scan FAILED: ${e.message}\nThe board is not updating until this is fixed (GitHub → Actions → PrecisionTimer scan).` }, now, { channel });
+      writeAtomic(f, JSON.stringify(box)); if (deliverNow) await deliverOutbox({ dataDir, notify }); else writeDelivery(dataDir, box, now, channel); } catch { /* already failing */ }
     process.exit(1);
   }
 }

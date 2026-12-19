@@ -39,11 +39,13 @@ jobs:
             mkdir data && cd data && git init --quiet -b "$BRANCH" && git remote add origin "$REMOTE"
           fi
 
+      # Decide and write. Nothing is sent here: every alert is put on record in data/outbox.json first.
+      # (The Telegram variables are passed only so the scan knows a channel exists.)
       - name: Scan
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: node scripts/scan.js --data-dir data
+        run: node scripts/scan.js --data-dir data --no-deliver
 
       - name: Publish
         if: always()
@@ -51,6 +53,25 @@ jobs:
           cd data
           git add -A
           git diff --cached --quiet || git commit --quiet -m "scan $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push --quiet origin "$BRANCH"
+          echo "PUBLISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+
+      # Send what is waiting — after the push, so an alert never arrives before the record it refers to is public.
+      # Runs even when the scan failed: the failure notice is in the outbox too. Exits non-zero (run goes red) when
+      # something is still undelivered; the next step pushes the delivery record either way.
+      - name: Deliver alerts
+        if: always()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: node scripts/deliver.js --data-dir data --published-at "$PUBLISHED_AT"
+
+      - name: Publish the delivery record
+        if: always()
+        run: |
+          cd data
+          git add -A
+          git diff --cached --quiet || git commit --quiet -m "delivery $(date -u +%Y-%m-%dT%H:%MZ)"
           git push --quiet origin "$BRANCH"
 
       - name: Keep the schedule alive
