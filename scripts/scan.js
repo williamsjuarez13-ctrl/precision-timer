@@ -28,6 +28,7 @@ import { adoptBook, advanceBook, applyIssued, nextFor } from '../engine/issued.j
 import { emptyOutbox, enqueue, recover, deliver, health, feedOf, markPublished } from '../engine/outbox.js';
 import { sha, versionsOf, versionTag } from './provenance.js';
 import { PAPER_SCHEMA, PAPER_DEFAULTS, openSet, orderSet, fillSet, markSet, summarySet, noticeTime } from '../engine/paper.js';
+import { paperVerdict } from '../engine/verdict.js';
 export { versionsOf } from './provenance.js';
 import { DETECTORS } from '../engine/detectors.js';
 import { makeClient } from '../engine/data.js';
@@ -296,7 +297,9 @@ export async function runScan({ client, now: nowArg, dataDir, config, model, not
     for (const st of mine) orderSet(set, { day: st.day, exposure: st.coins[sym].exposure, gateOn: st.gateTo, decisionClose: closeOf(st.day), decidedAt: nowIso, refClose: st.coins[sym].close,
       alertOf: n => (n === 'signal' && box.records.some(r => r.id === `signal|${st.day}`) ? `signal|${st.day}` : n === 'gate' && box.records.some(r => r.id === `gate|${st.day}`) ? `gate|${st.day}` : null) });
   }
-  card.paper = Object.fromEntries(Object.entries(paper.coins).map(([sym, set]) => [sym, summarySet(set, PP)])); card.paperPolicy = paper.policy;
+  // …and what may be concluded from them so far: signal against buy-and-hold, and against the gate alone (engine/verdict.js)
+  card.paper = Object.fromEntries(Object.entries(paper.coins).map(([sym, set]) => [sym, { ...summarySet(set, PP),
+    verdict: { vsHold: paperVerdict(set.accounts.signal.marks, set.accounts.hold.marks), vsGate: paperVerdict(set.accounts.signal.marks, set.accounts.gate.marks) } }])); card.paperPolicy = paper.policy;
 
   // 6. write, then deliver. Order matters:
   //   outbox first — an alert that was decided is on record before the state that would stop it being decided again
@@ -315,7 +318,7 @@ export async function runScan({ client, now: nowArg, dataDir, config, model, not
   writeAtomic(F('README.md'), `PrecisionTimer data branch — written by the hourly scan (scripts/scan.js). Do not edit by hand.\n\n- board.json — latest board (its signals and gate are the issued ones; board.replay is what today's rules replayed)\n- issued.json — the issued book: the last close decided, the gate, each coin's target and tranche, and the candidate set and input hash of that decision\n- ledger.jsonl — every frozen forecast and its score (append-only)\n- scorecard.json — the ledger, aggregated\n- outbox.json — every alert decided, with each delivery attempt and its outcome\n- paper.json — the paper accounts: cash, units, every order and fill (engine/paper.js)\n- alerts.json — last 200 alerts as the page lists them (state of delivery included)\n- delivery.json — delivery health\n- state.json — scan bookkeeping\n`);
   let dh = writeDelivery(dataDir, box, now, channel), delivered = 0;
   if (deliverNow && notify) { const out = await deliverOutbox({ dataDir, notify, now: tick, log }); dh = out.health; delivered = out.results.filter(x => x.outcome === 'accepted').length; }
-  return { asOf: board.asOf, members: board.rows.length, gate: board.market.gate, trend: board.market.trend, newDay, ledgerAdded: append.length - scores.length, scored: scores.length, alerts: alerts.length, delivered, delivery: dh.status, waiting: dh.waiting, failed: failed.length, source: client.source, issued: book.day, issuedLate: lateChanges.length, frozenUniverse: frozen, paperFills };
+  return { asOf: board.asOf, members: board.rows.length, gate: board.market.gate, trend: board.market.trend, newDay, ledgerAdded: append.length - scores.length, scored: scores.length, alerts: alerts.length, delivered, delivery: dh.status, waiting: dh.waiting, failed: failed.length, source: client.source, issued: book.day, issuedLate: adv.steps.filter(st => st.late).length, frozenUniverse: frozen, paperFills };
 }
 
 // One provider call per message part (engine/outbox.js splits long texts and resumes after the last confirmed part).
