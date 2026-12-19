@@ -14,11 +14,13 @@
 // place — where the page shows its age.
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DAY, buildSeries, splitSegments } from '../engine/series.js';
 import { indexAt } from '../engine/board.js';
 import { fetchBoard } from '../engine/live.js';
 import { entriesFor, scoreDue, scorecard } from '../engine/ledger.js';
+import { adoptBook, advanceBook, applyIssued, nextFor } from '../engine/issued.js';
 import { DETECTORS } from '../engine/detectors.js';
 import { makeClient } from '../engine/data.js';
 
@@ -32,6 +34,27 @@ export function fmtPrice(p) {
 }
 const readJson = (f, dflt) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return dflt; } };
 const readLines = f => { try { return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { return []; } };
+const sha = x => crypto.createHash('sha256').update(typeof x === 'string' ? x : JSON.stringify(x)).digest('hex');
+// What produced a decision: the engine version (and commit, when the Action provides it), and hashes of the rules and
+// of the measured model. Stored with every issued close and, in short form, on every ledger line.
+export const versionsOf = (config, model) => ({ engine: config.version, commit: process.env.GITHUB_SHA || null,
+  config: sha({ universe: config.universe, rank: config.rank, regime: config.regime, plan: config.plan, signal: config.signal }).slice(0, 16),
+  model: sha(model).slice(0, 16), modelFittedThrough: model.fittedThrough || null });
+// Hash of the closed candles behind a decision — per symbol, then one over the list — up to and including `day`.
+// The window is the last HASH_BARS candles: every data path returns at least that many (the direct fetch 1,000 for BTC
+// and ETH and 420 for the rest, the proxy at most 500), so the same candles hash the same whichever path delivered
+// them. `depth` (how many candles each series actually had) is recorded beside the hash, not in it: a 200-day average
+// started from 500 candles and one started from 1,000 differ by a hair, and the record should show which it was.
+export const HASH_BARS = 365;
+export function inputHashes(seriesList, syms, day) {
+  const t = Date.parse(day + 'T00:00:00Z'), per = {}, depth = {};
+  for (const sym of [...new Set(syms)].sort()) { const S = seriesList.find(x => x && x.sym === sym); if (!S) { per[sym] = null; continue; }
+    const rows = []; let n = 0; for (let i = 0; i < S.n && S.t[i] <= t; i++) { rows.push([S.t[i], S.o[i], S.h[i], S.l[i], S.c[i]]); n++; } per[sym] = sha(rows.slice(-HASH_BARS)).slice(0, 16); depth[sym] = n; }
+  return { per, depth, all: sha(per) };
+}
+// The ledger line for one issued close: target, word, close, and the tranche it rests on, per coin.
+const signalEntry = (day, book, extra = {}) => ({ type: 'signal', id: `signal|${day}`, day, issued: true, gate: book.gate.on === null ? null : book.gate.on ? 'ON' : 'OFF',
+  coins: Object.entries(book.coins).map(([sym, c]) => [sym, c.exposure, c.action, c.close, c.mode, c.cap ? c.cap.since : null, c.cap ? c.cap.entry : null, c.cap ? c.cap.stop : null]), ...extra });
 
 /* ───────── alert texts: every number in them comes from the board or from model.js ───────── */
 function gateText(board, model) {
@@ -95,8 +118,13 @@ export async function runScan({ client, now = Date.now(), dataDir, config, model
   // 1–3. candles → board (engine/live.js; the on-demand endpoint runs the very same function).
   // If this host cannot reach the exchange at all, take the board from the deployed endpoint instead
   // (same engine, same model) and fetch only the few candle series that scoring needs, via the proxy.
-  let board, seriesList, live, failed, must;
-  try { ({ board, seriesList, live, failed, must } = await fetchBoard({ client, now, config, model })); }
+  fs.mkdirSync(dataDir, { recursive: true });
+  const F = n => path.join(dataDir, n);
+  // the issued book and the candidate set frozen for the close it last decided (engine/issued.js)
+  const prior = readJson(F('issued.json'), null);
+  const freeze = prior && prior.decision ? { day: prior.decision.day, candidates: prior.decision.candidates } : null;
+  let board, seriesList, live, failed, must, candidates = null, frozen = false;
+  try { ({ board, seriesList, live, failed, must, candidates, frozen } = await fetchBoard({ client, now, config, model, freeze })); }
   catch (e) {
     if (!fallbackBoard) throw e;
     log(`direct fetch failed (${e.message}) — using the deployed board endpoint`);
@@ -108,13 +136,62 @@ export async function runScan({ client, now = Date.now(), dataDir, config, model
     must = new Set(['BTC', 'ETH', ...(config.holdings || []), ...(config.track || []), ...(config.watch || []).map(w => w.sym)]);
   }
 
-  // 4. ledger: freeze today's forecasts once, then score whatever has matured
-  fs.mkdirSync(dataDir, { recursive: true });
-  const F = n => path.join(dataDir, n);
+  // 4. ledger so far
   const state = readJson(F('state.json'), { runs: 0, sent: [], tiers: {}, touchAlerted: {}, lastPrice: {} });
   const lines = readLines(F('ledger.jsonl')), have = new Set(lines.map(l => l.id).filter(Boolean)), append = [];
+  const nowIso = new Date(now).toISOString(), V = versionsOf(config, model), vTag = `${V.engine}|${V.config.slice(0, 8)}|${V.model.slice(0, 8)}`;
+  const tOf = d => Date.parse(d + 'T00:00:00Z');
+
+  // 4a. THE ISSUED BOOK — what was published at each close, carried forward one close at a time. The board built above
+  // is a replay under today's rules; from here on its signals and gate are replaced by what is (or was) issued.
+  const C = config.signal.capitulation, R = config.regime, briefed = Object.keys(board.signals || {});
+  const longer = new Map(), seriesLong = async sym => {
+    let S = seriesList.find(x => x.sym === sym); if (S) return S; if (longer.has(sym)) return longer.get(sym);
+    try { const { bars } = await client.daily(sym, sym === 'BTC' || sym === 'ETH' ? 1000 : 420, now); const segs = splitSegments(bars.filter(b => b[4] > 0 && b[1] > 0)); S = buildSeries(sym, segs[segs.length - 1]); } catch { S = null; }
+    longer.set(sym, S); return S; };
+  const coins = {}; for (const sym of briefed) coins[sym] = await seriesLong(sym);
+  const btcS = await seriesLong('BTC'), direct = seriesList.length > 0;
+  let book = prior && prior.book ? prior.book : null;
+  if (!book) {   // MIGRATION: adopt what was last published, once, and write down that it was adopted
+    const boot = adoptBook({ lines, lastBoard: readJson(F('board.json'), null), board, coins, btc: btcS, C, R, meta: V, at: nowIso });
+    book = boot.book; if (!have.has(boot.entry.id)) { append.push({ ...boot.entry, v: vTag }); have.add(boot.entry.id); }
+  }
+  const universe = (board.rows || []).map(r => r.sym), universeHash = sha([...universe].sort()).slice(0, 16);
+  const ih = inputHashes(direct ? seriesList : Object.values(coins).filter(Boolean), direct ? [...universe, ...briefed, 'BTC'] : [...briefed, 'BTC'], board.asOf);
+  const basis = direct ? 'candles' : 'board endpoint (only the briefed coins\' candles were fetched here)';
+  const adv = advanceBook(book, { board, coins, btc: btcS, C, R, metaFor: (d, late) => ({ ...V, issuedAt: nowIso, decisionClose: new Date(tOf(d) + DAY).toISOString(), late,
+    basis: late ? 'issued late, from the candles available now' : basis, universeHash: late ? null : universeHash, inputHash: late ? null : ih.all }) });
+  const lateChanges = [], bookNotes = [], gateFlips = [];
+  for (const st of adv.steps) {
+    bookNotes.push(...st.events.map(e => e.text));
+    if (st.gateTo !== null && st.gateFrom !== null && st.gateTo !== st.gateFrom) gateFlips.push(st);
+    if (!st.late) continue;
+    // a close no scan issued in time: logged now, in order, and marked late (its forecasts cannot be frozen after the fact)
+    const lateBook = { gate: { on: st.gateTo }, coins: st.coins };
+    const e = signalEntry(st.day, lateBook, { late: true, at: nowIso, v: vTag, ...(st.events.length ? { notes: st.events.map(x => x.text) } : {}) });
+    if (!have.has(e.id)) { append.push(e); have.add(e.id); } if (st.changes.length) lateChanges.push({ day: st.day, changes: st.changes });
+  }
+  book = adv.book;
+  // the candidate set and the candles this close was decided on: recorded once; a later difference is a CORRECTION
+  // event, written down — the issued decision stands, and the next close is applied to it as issued
+  let decision = prior && prior.decision && prior.decision.day === board.asOf ? prior.decision : null; const corrections = (prior && prior.corrections) || [];
+  if (!decision) decision = { day: board.asOf, candidates: candidates || universe, universe, universeHash, inputHash: ih.all, per: ih.per, depth: { BTC: ih.depth.BTC ?? null, ETH: ih.depth.ETH ?? null }, basis, firstPublishedAt: nowIso, missing: board.market.missing || 0 };
+  else if (decision.basis === basis && decision.inputHash !== ih.all) {
+    const changed = Object.keys({ ...decision.per, ...ih.per }).filter(k => (decision.per || {})[k] !== ih.per[k]), id = `correction|${board.asOf}|${ih.all.slice(0, 12)}`;
+    if (!have.has(id)) { append.push({ type: 'correction', id, day: board.asOf, at: nowIso, was: decision.inputHash, now: ih.all, symbols: changed, v: vTag,
+      text: `the candles behind the ${board.asOf} decision changed after it was issued (${changed.slice(0, 8).join(', ')}${changed.length > 8 ? '…' : ''}); the issued decision stands` }); have.add(id); corrections.push({ id, day: board.asOf, at: nowIso, symbols: changed }); }
+  }
+  const pubHist = {}; for (const l of lines.concat(append)) if (l.type === 'signal') for (const c of l.coins) (pubHist[c[0]] = pubHist[c[0]] || []).push([l.day, c[1]]);
+  for (const [sym, c] of Object.entries(book.coins)) (pubHist[sym] = pubHist[sym] || []).push([book.day, c.exposure]);
+  for (const k of Object.keys(pubHist)) pubHist[k].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+  applyIssued(board, book, { nextOf: nextFor(board, coins, C, R), history: pubHist });
+  if (board.issued) Object.assign(board.issued, { universeHash: decision.universeHash, inputHash: decision.inputHash, firstPublishedAt: decision.firstPublishedAt, frozenUniverse: frozen, corrections: corrections.filter(c => c.day === board.asOf).length, notes: bookNotes });
+
+  // 4b. freeze today's forecasts once (each line carries the versions that produced it), then score whatever has matured
   const newDay = !state.lastLedgerDay || board.asOf > state.lastLedgerDay;
-  if (newDay) for (const e of entriesFor(board, model)) if (!have.has(e.id)) append.push(e);
+  if (newDay) for (const e of entriesFor(board, model)) { if (have.has(e.id)) continue;
+    const x = e.type === 'signal' ? signalEntry(board.asOf, book, { late: false, universeHash: decision.universeHash, inputHash: decision.inputHash, ...(bookNotes.length ? { notes: bookNotes } : {}) }) : e;
+    append.push({ ...x, v: vTag, at: nowIso }); have.add(e.id); }
   const extra = new Map(), seriesOf = async sym => {
     let S = seriesList.find(x => x.sym === sym) || extra.get(sym);
     if (S === undefined) { try { const { bars } = await client.daily(sym, 120, now); const segs = splitSegments(bars); S = buildSeries(sym, segs[segs.length - 1]); } catch { S = null; } extra.set(sym, S); }
@@ -131,13 +208,16 @@ export async function runScan({ client, now = Date.now(), dataDir, config, model
   const A = config.alerts || {}, alerts = [], rows = new Map([...board.rows, ...(board.extra || [])].map(r => [r.sym, r]));
   const push = (id, kind, title, text) => { if (!state.sent.includes(id)) { alerts.push({ id, at: new Date(now).toISOString(), kind, title, text }); state.sent.push(id); } };
   if (newDay) {
-    if (A.gateFlip && state.gate && state.gate !== board.market.gate) push(`gate|${board.asOf}`, 'gate', `Exposure gate ${board.market.gate}`, gateText(board, model));
+    if (A.gateFlip) for (const g of gateFlips) push(`gate|${g.day}`, 'gate', `Exposure gate ${g.gateTo ? 'ON' : 'OFF'}${g.late ? ' (issued late)' : ''}`,
+      g.late ? `EXPOSURE GATE ${g.gateTo ? 'ON' : 'OFF'} at the ${g.day} close — issued late, at ${nowIso.slice(0, 16).replace('T', ' ')} UTC: no scan had issued that close.` : gateText(board, model));
     // heads-up on the first ON reading that still has to be confirmed (BTC under its 200-day EMA)
-    else if (A.gateFlip && board.market.confirm && board.market.confirm.waiting && board.market.confirm.have === 1) push(`pending|${board.asOf}`, 'gate', 'Gate reading ON — not confirmed yet',
+    if (A.gateFlip && !gateFlips.some(g => g.day === board.asOf) && board.market.confirm && board.market.confirm.waiting && board.market.confirm.have === 1) push(`pending|${board.asOf}`, 'gate', 'Gate reading ON — not confirmed yet',
       [`The market trend reached ${board.market.trend}/3 at the ${board.asOf} close, but BTC is under its 200-day EMA, so the gate needs ${board.market.confirm.need} such closes in a row before it turns ON. This was close 1.`, '', 'No change to any signal yet.'].join('\n'));
     const changed = Object.entries(board.signals || {}).filter(([, s]) => s.changedToday);
     if (A.signalChange && changed.length) push(`signal|${board.asOf}`, 'signal', `${changed.map(([sym, s]) => `${sym} ${s.action}`).join(', ')}`,
       [`SIGNAL CHANGE at the ${board.asOf} close`, ...briefingLines(board).filter(l => l.startsWith('▶')).map(l => l.slice(2)), '', `Market trend ${board.market.trend}/3, gate ${board.market.gate}.`].join('\n'));
+    for (const lc of lateChanges) push(`signal|${lc.day}`, 'signal', `${lc.changes.map(c => `${c.sym} ${c.action}`).join(', ')} (issued late)`,
+      [`SIGNAL CHANGE at the ${lc.day} close — issued late, at ${nowIso.slice(0, 16).replace('T', ' ')} UTC: no scan had issued that close.`, ...lc.changes.map(c => `${c.sym}: ${c.action} — ${Math.round(c.from * 100)}% → ${Math.round(c.to * 100)}%`)].join('\n'));
     const evs = board.events.filter(e => (A.events?.[e.event] || []).includes(e.tier));
     if (evs.length) push(`events|${board.asOf}`, 'event', `${evs.length} event${evs.length > 1 ? 's' : ''}: ${evs.slice(0, 4).map(e => e.sym).join(', ')}${evs.length > 4 ? '…' : ''}`, eventsDigest(evs, board, model));
     // a holding's tier change is only reported once it has held for two closes (ranks near a boundary flap)
@@ -150,7 +230,7 @@ export async function runScan({ client, now = Date.now(), dataDir, config, model
       delete state.tierPending[s]; state.tiers[s] = r.tier;
       if (A.holdingsTier) { const q = model.rank.horizons[30].test.quintileExcess;
         push(`tier|${board.asOf}|${s}`, 'tier', `${s}: ${was} → ${r.tier}`, `${s} moved from ${was} to ${r.tier} (rank #${r.rank}/${board.rows.length}) and held there for two closes.\nSince ${model.split}, 30 days later the best fifth of the rank averaged ${sg(q[4])} vs the market and the worst fifth ${sg(q[0])}.`); } }
-    state.gate = board.market.gate;
+    state.gate = board.market.gate;   // kept for older readers; the gate itself lives in issued.json
     state.lastLedgerDay = board.asOf;
   }
   for (const lv of board.levels.filter(l => l.kind === 'watch')) {
@@ -174,12 +254,13 @@ export async function runScan({ client, now = Date.now(), dataDir, config, model
   const feed = readJson(F('alerts.json'), []).concat(alerts).slice(-200);
   if (append.length) fs.appendFileSync(F('ledger.jsonl'), append.map(l => JSON.stringify(l)).join('\n') + '\n');
   fs.writeFileSync(F('board.json'), JSON.stringify(board));
+  fs.writeFileSync(F('issued.json'), JSON.stringify({ schema: 1, book, decision, corrections: corrections.slice(-50) }));
   fs.writeFileSync(F('scorecard.json'), JSON.stringify({ updatedAt: new Date(now).toISOString(), modelFittedThrough: model.fittedThrough, ...card }));
   fs.writeFileSync(F('alerts.json'), JSON.stringify(feed));
   fs.writeFileSync(F('state.json'), JSON.stringify(state));
   fs.writeFileSync(F('vercel.json'), JSON.stringify({ git: { deploymentEnabled: false } }));     // this branch is data, not a site
-  fs.writeFileSync(F('README.md'), `PrecisionTimer data branch — written by the hourly scan (scripts/scan.js). Do not edit by hand.\n\n- board.json — latest board\n- ledger.jsonl — every frozen forecast and its score (append-only)\n- scorecard.json — the ledger, aggregated\n- alerts.json — last 200 alerts\n- state.json — scan bookkeeping\n`);
-  return { asOf: board.asOf, members: board.rows.length, gate: board.market.gate, trend: board.market.trend, newDay, ledgerAdded: append.length - scores.length, scored: scores.length, alerts: alerts.length, delivered, failed: failed.length, source: client.source };
+  fs.writeFileSync(F('README.md'), `PrecisionTimer data branch — written by the hourly scan (scripts/scan.js). Do not edit by hand.\n\n- board.json — latest board (its signals and gate are the issued ones; board.replay is what today's rules replayed)\n- issued.json — the issued book: the last close decided, the gate, each coin's target and tranche, and the candidate set and input hash of that decision\n- ledger.jsonl — every frozen forecast and its score (append-only)\n- scorecard.json — the ledger, aggregated\n- alerts.json — last 200 alerts\n- state.json — scan bookkeeping\n`);
+  return { asOf: board.asOf, members: board.rows.length, gate: board.market.gate, trend: board.market.trend, newDay, ledgerAdded: append.length - scores.length, scored: scores.length, alerts: alerts.length, delivered, failed: failed.length, source: client.source, issued: book.day, issuedLate: lateChanges.length, frozenUniverse: frozen };
 }
 
 export function telegramNotifier(token, chatId) {

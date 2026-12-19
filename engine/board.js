@@ -20,7 +20,7 @@ export function indexAt(S, t) {
   return i >= 0 && i < S.n && S.t[i] === t ? i : -1;
 }
 
-export function snapshot(seriesList, t, config, { withEvents = true } = {}) {
+export function snapshot(seriesList, t, config, { withEvents = true, missing = 0 } = {}) {
   const U = config.universe;
   const btcS = seriesList.find(S => S.sym === 'BTC');
   const bi = btcS ? indexAt(btcS, t) : -1;
@@ -48,7 +48,7 @@ export function snapshot(seriesList, t, config, { withEvents = true } = {}) {
   const feats = members.map(m => m.f);
   const ranks = rankUniverse(feats, config.rank.factors);
   members.forEach((m, j) => Object.assign(m, ranks[j]));
-  const market = marketState(btcF, feats, config.regime);
+  const market = marketState(btcF, feats, config.regime, { missing });
 
   // 3. events on the bar that just closed
   if (withEvents) {
@@ -75,28 +75,32 @@ function autoLevels(S, i) {
 
 // seriesList: buildSeries() results for every candidate (closed bars only).
 // live: { SYM: last traded price } — display and level distance only; never used for a signal.
-export function buildBoard({ seriesList, live = {}, now, model, config }) {
+// missing: how many candidate coins could not be loaded for this close (engine/live.js) — see regime.js marketState.
+export function buildBoard({ seriesList, live = {}, now, model, config, missing = 0 }) {
   const btcS = seriesList.find(S => S.sym === 'BTC');
   if (!btcS) throw new Error('BTC series missing — cannot establish the as-of bar or the market state');
   const t = btcS.t[btcS.n - 1];
-  const snap = snapshot(seriesList, t, config);
+  const snap = snapshot(seriesList, t, config, { missing });
   if (snap.members.length < Math.min(30, config.universe.size * 0.3)) throw new Error(`universe has only ${snap.members.length} members — data is incomplete`);
 
   // market history (≈180 days, using today's candidate set). The gate depends on the path (hysteresis, and the
   // confirmation while BTC is under its 200-day EMA): it is replayed over this window from the first decisive reading.
-  const HIST = 180, hist = [];
+  const HIST = 180, cal = [];
   for (let d = HIST - 1; d >= 1; d--) {
-    const s = snapshot(seriesList, t - d * DAY, config, { withEvents: false });
-    if (s.btc && s.members.length >= 20) hist.push({ t: t - d * DAY, day: iso(t - d * DAY), trend: s.market.trend, breadth50: r(s.market.breadth50, 3), above200: s.market.components.btcAbove200 });
+    const s = snapshot(seriesList, t - d * DAY, config, { withEvents: false }), ok = !!(s.btc && s.market.decisive);
+    cal.push({ t: t - d * DAY, day: iso(t - d * DAY), ok, trend: ok ? s.market.trend : null, breadth50: ok ? r(s.market.breadth50, 3) : null, above200: ok ? s.market.components.btcAbove200 : null });
   }
-  hist.push({ t, day: iso(t), trend: snap.market.trend, breadth50: r(snap.market.breadth50, 3), above200: snap.market.components.btcAbove200 });
-  const readings = hist.map(h => ({ trend: h.trend, full: 3, above200: h.above200 }));
+  cal.push({ t, day: iso(t), ok: snap.market.decisive !== false, trend: snap.market.trend, breadth50: r(snap.market.breadth50, 3), above200: snap.market.components.btcAbove200 });
+  // one reading per CALENDAR day: a day whose market state could not be established is null (the gate holds and the
+  // run of ON closes is broken), so the three-close confirmation can only be met by consecutive closes
+  const readings = cal.map(h => (h.ok ? { trend: h.trend, full: 3, above200: h.above200 } : null));
   const gp = gatePath(readings, config.regime), confirm = gateConfirm(readings, config.regime);
   // what BTC has to do at the NEXT daily close for each of its two facts (the 30-day comparison then looks at the close 29 bars back)
   const bN = btcS.n - 1, flip = { btc200: sig(btcS.e200[bN]), btc30: bN >= 29 ? sig(btcS.c[bN - 29]) : null };
-  hist.forEach((h, j) => { h.gate = gp[j] === true ? 'ON' : 'OFF'; h.gateKnown = gp[j] !== null; });
-  snap.market.gate = hist[hist.length - 1].gate;
-  const gateOn = new Map(hist.map((h, j) => [h.t, gp[j]]));
+  cal.forEach((h, j) => { h.gate = gp[j] === true ? 'ON' : 'OFF'; h.gateKnown = gp[j] !== null; });
+  const hist = cal.filter(h => h.ok);
+  snap.market.gate = cal[cal.length - 1].gate;
+  const gateOn = new Map(cal.map((h, j) => [h.t, gp[j]]));
   let gateDays = 1; for (let j = hist.length - 2; j >= 0 && hist[j].gate === snap.market.gate; j--) gateDays++;
   let trendDays = 1; for (let j = hist.length - 2; j >= 0 && hist[j].trend === snap.market.trend; j--) trendDays++;
 
@@ -171,7 +175,7 @@ export function buildBoard({ seriesList, live = {}, now, model, config }) {
     // describe the OLD rules. Fix: run the calibrate workflow.
     configDrift: JSON.stringify(model.config) !== JSON.stringify({ universe: config.universe, rank: config.rank, regime: config.regime, plan: config.plan, signal: config.signal }),
     market: { ...snap.market, breadth50: r(snap.market.breadth50, 3), breadth200: r(snap.market.breadth200, 3), medianRsi: r(snap.market.medianRsi, 1),
-      btcVs200: r(snap.market.btcVs200, 2), btc30d: r(snap.market.btc30d, 2), gateDays, trendDays, confirm, flip, history: hist.map(({ t: _t, above200: _a, ...h }) => h) },
+      btcVs200: r(snap.market.btcVs200, 2), btc30d: r(snap.market.btc30d, 2), gateDays, trendDays, confirm, flip, unknownDays: cal.filter(h => !h.ok).length, history: hist.map(({ t: _t, above200: _a, ok: _o, ...h }) => h) },
     holdings: (config.holdings || []).filter(s => bySym.has(s) || extra.some(x => x.sym === s)),
     track: (config.track || []).filter(s => bySym.has(s) || extra.some(x => x.sym === s)),
     notInUniverse: wanted.filter(s => !bySym.has(s)),      // held / tracked but outside today's universe (shown without a rank)

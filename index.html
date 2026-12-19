@@ -106,6 +106,7 @@ import model from './model/model.js';
 import { bands, touchProb, planOdds, isExtrapolated, HORIZONS } from './engine/forecast.js';
 import { readPosition, isAddress } from './engine/aave4.js';
 import { report as positionReport, assess } from './engine/position.js';
+import { applyIssued } from './engine/issued.js';
 
 const $ = id => document.getElementById(id);
 const h = (tag, attrs = {}, ...kids) => { const e = document.createElement(tag); for (const [k, v] of Object.entries(attrs)) { if (v === null || v === undefined || v === false) continue; if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else if (k === 'html') e.innerHTML = v; else e.setAttribute(k, v); } for (const c of kids.flat()) if (c !== null && c !== undefined && c !== false) e.append(c.nodeType ? c : document.createTextNode(String(c))); return e; };
@@ -149,6 +150,11 @@ async function load() {
   try { card = await getJson(`${base}/scorecard.json${bust}`); } catch { card = null; }
   try { alerts = await getJson(`${base}/alerts.json${bust}`); } catch { alerts = null; }
   try { scanState = await getJson(`${base}/state.json${bust}`); } catch { scanState = null; }
+  // What was ISSUED is the record (engine/issued.js). The scan's board and the on-demand endpoint both carry it; a
+  // board that does not (an older endpoint, a local folder) gets the published book laid over it here when the book
+  // covers the same close — and is otherwise labelled a replay, below.
+  if (board && board.issued === undefined) { let file = null; try { file = await getJson(`${base}/issued.json${bust}`); } catch { file = null; }
+    if (file && file.book && file.book.day === board.asOf) applyIssued(board, file.book); else board.issued = file && file.book ? { day: file.book.day, source: 'behind' } : null; }
   if (!board) { $('banners').replaceChildren(h('div', { class: 'alert critical' }, h('span', {}, '✕'), h('span', {}, h('b', {}, 'No data. '), `Neither the scan output nor the on-demand endpoint answered (${errs.join('; ')}). Check GitHub → Actions → "PrecisionTimer scan", and that /api/board is deployed.`))); $('age').lastChild.textContent = 'no data'; $('age').className = 'chip st-critical'; return; }
   selected = selected || (board.holdings[0] && rowOf(board.holdings[0]) ? board.holdings[0] : 'ETH');
   render();
@@ -171,6 +177,15 @@ function renderHead() {
   const unlogged = loggedDay && loggedDay < board.asOf && closeAgeH > 8;
   if (!scanBoard || scanAgeH > 26 || unlogged) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, !scanBoard ? 'The scan has not run yet. ' : `The scan is behind (last run ${ago(scanBoard.generatedAt)}${loggedDay ? ', last close logged ' + loggedDay : ''}). `), 'The board itself is current (computed on demand), but closes are not being logged, scored or alerted until it runs. Check GitHub → Actions → "PrecisionTimer scan".')));
   if (scanState && scanState.lastError) B.push(h('div', { class: 'alert critical' }, h('span', {}, '✕'), h('span', {}, h('b', {}, 'The last scan failed. '), `${scanState.lastError.at.slice(0, 16).replace('T', ' ')} UTC — ${scanState.lastError.message}. Nothing is being logged or alerted until it is fixed (GitHub → Actions → "PrecisionTimer scan").`)));
+  // issued record vs replay: say which one the signals below are
+  const I = board.issued, utc = t => (t ? String(t).slice(0, 16).replace('T', ' ') + ' UTC' : '—');
+  if (!I) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Replay, not an issued signal. '), `No issued record could be read for the close of ${board.asOf}. The signals below are what today's rules give when the past is replayed; they have not been published or logged, and the words BUY / SELL compare with that replay, not with anything you were told.`)));
+  else if (I.source === 'provisional') B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, `Provisional for the close of ${board.asOf}. `), `The scan has not issued this close yet. What is shown is that close applied to the record issued through ${I.lastIssued}, the way the scan will apply it; it becomes a signal when it is logged.`)));
+  else if (I.source === 'behind') B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, `The issued record ends at the close of ${I.day}. `), `The signals below for ${board.asOf} are a replay under today's rules, not an issued signal.`)));
+  if (I && I.meta && I.meta.late) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Issued late. '), `No scan issued the ${I.day} close when it happened; it was issued at ${utc(I.meta.issuedAt)} from the candles available then.`)));
+  if (I && I.divergence && I.divergence.length) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Replay and record differ. '), I.divergence.map(d => d.text).join('; ') + '. The issued record stands; the replay is shown for comparison only.')));
+  if (I && I.corrections) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Data corrected after the decision. '), `The exchange changed candles behind the ${I.day} decision after it was issued (${I.corrections} correction${I.corrections > 1 ? 's' : ''} logged). The decision stands as issued.`)));
+  if (board.market.decisive === false) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Market state incomplete. '), `${board.market.missing ? board.market.missing + ' coin(s) could not be loaded' : 'Not every trend fact could be measured'} at the ${board.asOf} close, and the missing part could change the reading. The gate is held where it was — an unknown reading is not treated as OFF — and it does not count toward the closes needed to turn ON.`)));
   if (board.configDrift) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Settings changed since the model was measured. '), 'The statistics shown describe the previous rules. Run the "PrecisionTimer calibrate" workflow.')));
   if ((Date.now() - Date.parse(model.fittedThrough)) / 864e5 > 60) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Model is ' + Math.round((Date.now() - Date.parse(model.fittedThrough)) / 864e5) + ' days old. '), 'Re-measure with the "PrecisionTimer calibrate" workflow.')));
   if (board.noData && board.noData.length) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'No candles for: '), board.noData.join(', ') + ' — check the tickers in pt.config.js.')));
@@ -379,10 +394,11 @@ function renderBriefing() {
   const changed = syms.filter(sym => sigs[sym].changedToday);
   const cards = syms.map(sym => { const s = sigs[sym], rec = s.record, chg = s.sincePrice > 0 ? (s.price / s.sincePrice - 1) * 100 : null;
     const flush = s.cap && s.cap.why === 'flush', be = s.mode === 'capitulation' && rec && rec.capitulation && rec.capitulation.byEntry ? rec.capitulation.byEntry[flush ? 'flush' : 'rsi'] : null;
-    const why = s.mode === 'trend' ? `Market trend ${s.trend}/3 — the gate is ON.` : s.mode === 'capitulation' ? `Half-size capitulation buy of ${s.cap.since} at ${fp(s.cap.entry)}, on ${flush ? 'a flush day (a deep drop that closed in the upper half of its range)' : 'the RSI turn'}; the gate is still OFF.` : s.exit ? `Capitulation tranche closed today (${s.exit}).` : `Market trend ${s.trend}/3 — the gate is OFF.`;
+    const why = s.mode === 'trend' ? `Market trend ${s.trend}/3 — the gate is ON.` : s.mode === 'capitulation' && !s.cap ? 'Half-size capitulation tranche; its entry and stop are not on record. The gate is still OFF.' : s.mode === 'capitulation' ? `Half-size capitulation buy of ${s.cap.since} at ${fp(s.cap.entry)}, on ${flush ? 'a flush day (a deep drop that closed in the upper half of its range)' : 'the RSI turn'}; the gate is still OFF.` : s.exit ? `Capitulation tranche closed today (${s.exit}).` : `Market trend ${s.trend}/3 — the gate is OFF.`;
     return h('div', { class: 'sig' + (s.changedToday ? ' chg' : '') },
       h('div', { class: 'h' }, h('span', {}, h('b', {}, sym), ' ', h('span', { class: 'mono' }, fp(s.price))),
         h('span', { class: 'act ' + actClass(s.action) }, h('i', { 'aria-hidden': 'true' }), s.action, ' · ', Math.round(s.exposure * 100) + '%')),
+      s.carried ? h('div', { class: 'note', style: 'margin-top:4px' }, h('b', {}, 'Carried. '), s.carried === 'no-tranche' ? 'This size is on record with no entry or stop, so the stop and the exit rules cannot be applied to it. The target is kept as issued until the record is repaired or the gate turns ON.' : 'No candle for this coin at this close: the target issued before is kept, not recomputed.') : null,
       h('div', { class: 'note', style: 'margin-top:4px' }, why, ' ', s.changedToday ? h('b', {}, 'Changed at this close.') : `Since ${s.since} at ${fp(s.sincePrice)} (${sg(chg)}).`),
       signalChart(sym, s),
       h('ul', {}, ...s.next.map(n => h('li', {}, h('b', {}, n.to > s.exposure ? (s.exposure === 0 ? 'BUY ' : 'ADD ') + Math.round(n.to * 100) + '%' : (n.to === 0 ? 'SELL all' : 'TRIM')), ' when ' + n.when))),
@@ -393,9 +409,11 @@ function renderBriefing() {
   const caps = syms.map(sym => sigs[sym].record && sigs[sym].record.capture).filter(c => c && c.rallyShare !== null && c.fallShare !== null);
   const span = k => { const v = caps.map(c => Math.round(c[k] * 100)); return Math.min(...v) === Math.max(...v) ? v[0] + '%' : `${Math.min(...v)}–${Math.max(...v)}%`; };
   const capText = caps.length ? `: over its history it caught a median ${span('rallyShare')} of each big rally (by coin) and took ${span('fallShare')} of each big fall.` : '.';
+  const I = board.issued, stamp = !I ? 'Replay under today\'s rules — not issued.' : I.source === 'issued' ? `Issued ${I.firstPublishedAt || (I.meta && I.meta.issuedAt) ? 'at ' + String(I.firstPublishedAt || I.meta.issuedAt).slice(0, 16).replace('T', ' ') + ' UTC' : 'record'}${I.meta && I.meta.engine ? ' · engine ' + I.meta.engine : I.meta && I.meta.adopted ? ' · adopted from the ' + I.meta.adopted : ''}${I.inputHash ? ' · inputs ' + I.inputHash.slice(0, 8) : ''}.` : I.source === 'provisional' ? `Provisional — the record is issued through ${I.lastIssued}.` : `Replay — the issued record ends at ${I.day}.`;
   $('briefing').replaceChildren(h('h2', {}, 'Daily briefing — close of ' + board.asOf),
+    h('p', { class: 'note', style: 'margin-bottom:6px' }, h('b', {}, stamp), ' Each word (BUY, HOLD, SELL…) compares this close with the target issued at the close before.'),
     h('p', { class: 'note', style: 'margin-bottom:10px' }, changed.length ? h('b', {}, `Changed today: ${changed.map(sym => `${sym} ${sigs[sym].action}`).join(', ')}. `) : 'No changes at this close. ',
-      `Signals only change at the daily close; the next one is ${new Date(nextCloseAt()).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} your time. Market trend ${m.trend}/3, gate ${m.gate} for ${m.gateDays} days. Shaded on each chart: when the signal was in (dark = 100%, light = 50% capitulation tranche); green dot = buy, red dot = sell. It will not catch the exact top or bottom${capText}`),
+      `Signals only change at the daily close; the next one is ${new Date(nextCloseAt()).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} your time. Market trend ${m.trend}/3, gate ${m.gate}${m.gateDays ? ` for ${m.gateDays} days` : ''}. Shaded on each chart: when the signal was in (dark = 100%, light = 50% capitulation tranche); green dot = buy, red dot = sell. It will not catch the exact top or bottom${capText}`),
     h('div', { class: 'brief' }, cards));
 }
 
