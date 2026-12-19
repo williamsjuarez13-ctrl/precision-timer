@@ -3,13 +3,17 @@
 // model/model.js.  This is also the backtest: it replays the engine's own snapshot() for every day
 // since config.calibration.start, with a point-in-time universe (delisted coins included while they
 // traded), and reports every rule separately for the period from config.calibration.split onward.
-// The forecast tables are fitted before the split and scored after it (a true out-of-sample test);
-// for rules you design, the later period is only a fair test if you had the idea before looking at it.
+// The forecast tables go through three stretches of history (config.calibration): fitted on TRAIN, the kind of table
+// chosen on VALIDATION, and that choice scored once on TEST — which chooses nothing. A sample whose forward window
+// crosses a boundary is purged from the earlier side, and every threshold that is "fitted" (winsorisation limits,
+// volatility cut-points) comes from the fitting side only. For rules you design, the later period is only a fair
+// test if you had the idea before looking at it.
 //
 //   npm run calibrate                 download/refresh history into .cache/1d, then measure
 //   npm run calibrate -- --offline    measure from the cache only
 //   PT_DATA_DIR=/some/dir             use another cache directory
 //   PT_UNTIL=2026-07-31 PT_MODEL_OUT=/tmp/m   measure as of a past date, write elsewhere
+//   PT_CAL_START / PT_CAL_VALID / PT_CAL_SPLIT   other calibration dates than pt.config.js (what-if runs and the test suite)
 //
 // To test an idea: change pt.config.js (or add a factor / detector in engine/), run this, and read
 // model/REPORT.md. If the out-of-sample columns don't improve, the idea didn't work.
@@ -24,6 +28,7 @@ import { HORIZONS, PROBS, TOUCH_STEP, TOUCH_MAX, STOPS, TARGETS, bands, touchPro
 import { DETECTORS, planFor } from '../engine/detectors.js';
 import { makeClient, pooled } from '../engine/data.js';
 import { gatePath, exposurePath } from '../engine/signal.js';
+import { sha, rulesOf, configHashOf, modelHashOf, engineCommit } from './provenance.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = new Set(process.argv.slice(2));
@@ -31,7 +36,11 @@ const CACHE = process.env.PT_DATA_DIR || path.join(ROOT, '.cache', '1d');
 // PT_UNTIL=YYYY-MM-DD measures as if that were the last closed day (used by `npm run paper` for honest forward tests)
 const NOW = process.env.PT_UNTIL ? Date.parse(process.env.PT_UNTIL + 'T00:00:00Z') + DAY : Date.now();
 const OUT = process.env.PT_MODEL_OUT || path.join(ROOT, 'model');
-const START = Date.parse(config.calibration.start), SPLIT = Date.parse(config.calibration.split);
+const CAL = { start: process.env.PT_CAL_START || config.calibration.start, split: process.env.PT_CAL_SPLIT || config.calibration.split,
+  validationFrom: process.env.PT_CAL_VALID || (process.env.PT_CAL_SPLIT ? process.env.PT_CAL_SPLIT : config.calibration.validationFrom || config.calibration.split) };
+const START = Date.parse(CAL.start), SPLIT = Date.parse(CAL.split), VALID = Date.parse(CAL.validationFrom);
+if (!(VALID <= SPLIT)) throw new Error('calibration.validationFrom must not be later than calibration.split');
+const BUILT_AT = new Date().toISOString();   // when this build actually ran (generatedAt is the as-of time, which PT_UNTIL can set in the past)
 if (!HORIZONS.includes(config.plan.maxDays)) throw new Error(`config.plan.maxDays must be one of ${HORIZONS} (the horizons the model measures)`);
 const KMAX = Math.max(...HORIZONS);
 const log = (...a) => console.error(...a);
@@ -61,12 +70,14 @@ async function refreshCache() {
   log(`refresh done (${failed} failed)`);
 }
 
+const INPUTS = {};   // sym → hash of the closed candles it was built from (the model's input hash is over these)
 function loadSeries() {
   const out = [];
   for (const f of fs.readdirSync(CACHE)) {
     if (!f.endsWith('USDT.json')) continue;
     const sym = f.slice(0, -9); if (isExcludedName(sym)) continue;
     let bars = JSON.parse(fs.readFileSync(path.join(CACHE, f), 'utf8')).filter(b => b[0] + DAY <= NOW && b[4] > 0 && b[1] > 0);
+    INPUTS[sym] = sha(bars.map(b => b.slice(0, 7))).slice(0, 16);
     const segs = splitSegments(bars);
     segs.forEach((seg, q) => { if (seg.length >= 60) out.push(buildSeries(q === segs.length - 1 ? sym : `${sym}~${q}`, seg)); });
   }
@@ -120,21 +131,26 @@ async function main() {
   const N = R.D.length;
   log(`replay done in ${((Date.now() - t00) / 1000).toFixed(1)}s — ${N} member-days, ${mkt.filter(Boolean).length} days with a universe`);
 
-  // forward close-to-close returns (reference = the signal bar's close), winsorised, minus the same-day universe mean
-  const fwd = {}, exc = {}, uniMean = {};
+  // forward close-to-close returns (reference = the signal bar's close), winsorised, minus the same-day universe mean.
+  // The winsorisation limits are "fitted" numbers, so they come from the fitting side only: samples whose whole
+  // forward window ends before the split. They are then applied unchanged to every period.
+  const splitD = dayIdx(SPLIT), valD = dayIdx(VALID);
+  const fwd = {}, exc = {}, uniMean = {}, winsor = {};
   for (const k of HORIZONS) {
     const raw = new Float64Array(N).fill(NaN);
     for (let r = 0; r < N; r++) { const S = R.S[r], i = R.i[r]; if (i + k < S.n) raw[r] = S.c[i + k] / S.c[i] - 1; }
-    const srt = Array.from(raw).filter(x => !Number.isNaN(x)).sort((a, b) => a - b), lo = quant(srt, 0.005), hi = quant(srt, 0.995);
+    const srt = []; for (let r = 0; r < N; r++) if (!Number.isNaN(raw[r]) && R.D[r] + k < splitD) srt.push(raw[r]); srt.sort((a, b) => a - b);
+    const lo = quant(srt, 0.005), hi = quant(srt, 0.995); winsor[k] = { lo: rd(lo, 4), hi: rd(hi, 4), n: srt.length };
     const w = raw.map(x => (Number.isNaN(x) ? NaN : Math.min(hi, Math.max(lo, x))));
     const sum = new Float64Array(T), cnt = new Float64Array(T);
     for (let r = 0; r < N; r++) if (!Number.isNaN(w[r])) { sum[R.D[r]] += w[r]; cnt[R.D[r]]++; }
     fwd[k] = w; uniMean[k] = Array.from(sum, (s, D) => (cnt[D] ? s / cnt[D] : null));
     exc[k] = w.map((x, r) => (Number.isNaN(x) ? NaN : x - uniMean[k][R.D[r]]));
   }
-  const splitD = dayIdx(SPLIT);
   const ERAS = { all: [0, T], train: [0, splitD], test: [splitD, T] };
   const inEra = (r, e) => R.D[r] >= ERAS[e][0] && R.D[r] < ERAS[e][1];
+  // "before the split" for a k-day outcome means the outcome is known before the split, not just the start of it
+  const inEraK = (r, e, k) => (e === 'train' ? R.D[r] + k < splitD : inEra(r, e));
 
   /* ───────── 3. RANK ───────── */
   const rank = { factors: config.rank.factors, horizons: {} };
@@ -143,7 +159,7 @@ async function main() {
     for (const e of Object.keys(ERAS)) {
       const q = Array.from({ length: 5 }, () => ({ x: 0, raw: 0, n: 0, beat: 0 }));
       const topS = new Float64Array(T), topC = new Float64Array(T), botS = new Float64Array(T), botC = new Float64Array(T);
-      for (let r = 0; r < N; r++) { if (!inEra(r, e) || Number.isNaN(exc[k][r])) continue; const a = q[R.q[r] - 1]; a.x += exc[k][r]; a.raw += fwd[k][r]; a.n++; if (exc[k][r] > 0) a.beat++;
+      for (let r = 0; r < N; r++) { if (!inEraK(r, e, k) || Number.isNaN(exc[k][r])) continue; const a = q[R.q[r] - 1]; a.x += exc[k][r]; a.raw += fwd[k][r]; a.n++; if (exc[k][r] > 0) a.beat++;
         if (R.q[r] === 5) { topS[R.D[r]] += exc[k][r]; topC[R.D[r]]++; } if (R.q[r] === 1) { botS[R.D[r]] += exc[k][r]; botC[R.D[r]]++; } }
       // spread series by day (top − bottom), bootstrapped
       const [lo, hi] = ERAS[e]; const spS = [], spC = [];
@@ -186,7 +202,8 @@ async function main() {
   market.gateCurves = {};
   for (const [name, ret] of [['BTC', dailyRet(btc)], ['ETH', dailyRet(eth)], ['universe', ewRet]]) {
     market.gateCurves[name] = {};
-    for (const e of ['train', 'test']) market.gateCurves[name][e] = { hold: curve(ret, false, ERAS[e]), gated: curve(ret, true, ERAS[e]) };
+    // a day's return runs to the NEXT close: the last day counted as "before the split" is the one whose next close is still before it
+    for (const e of ['train', 'test']) { const span = e === 'train' ? [ERAS.train[0], Math.max(ERAS.train[0], ERAS.train[1] - 1)] : ERAS[e]; market.gateCurves[name][e] = { hold: curve(ret, false, span), gated: curve(ret, true, span) }; }
   }
 
   /* ───────── 4b. DAILY SIGNAL (engine/signal.js) — the record printed next to every briefing ───────── */
@@ -337,56 +354,111 @@ async function main() {
     const b = [[], [], []]; for (const r of idx) b[R.sg[r] < cuts[0] ? 0 : R.sg[r] < cuts[1] ? 1 : 2].push(r);
     return { sigmaCuts: cuts, pooled: fit(idx), buckets: b.map(fit) };
   }
-  const allIdx = [], trainIdx = [], testIdx = [];
-  for (let r = 0; r < N; r++) { if (!ok[r]) continue; allIdx.push(r); (R.D[r] < splitD ? trainIdx : testIdx).push(r); }
-  const fTrain = fitModel(trainIdx);
-  // out-of-sample validation: tables fitted on TRAIN, scored on TEST, through the engine's own lookup functions
-  function validate(mode) {
-    const M = { forecast: { ...fTrain, mode } }, v = { bands: {}, touch: {}, byCoin: {} };
+  // TRAIN | VALIDATION | TEST, purged. A sample counts on a side only if its whole forward window (the longest
+  // horizon, KMAX days) is known there: one that starts before a boundary and ends after it is dropped from the
+  // earlier side, so nothing is fitted on prices from the stretch it is then scored on.
+  const allIdx = [], trainIdx = [], valIdx = [], preIdx = [], testIdx = []; let purgedTrain = 0, purgedPre = 0;
+  for (let r = 0; r < N; r++) { if (!ok[r]) continue; const D = R.D[r]; allIdx.push(r);
+    if (D >= splitD) { testIdx.push(r); continue; }
+    if (D + KMAX >= splitD) { purgedPre++; continue; }
+    preIdx.push(r);
+    if (D >= valD) valIdx.push(r); else if (D + KMAX < valD) trainIdx.push(r); else purgedTrain++; }
+  // Score tables on a set of samples through the engine's own lookup functions. detail = false: the pinball loss only
+  // (all that the choice of table needs).
+  function validate(F, mode, idx, detail = true) {
+    const M = { forecast: { ...F, mode } }, v = { bands: {}, touch: {}, byCoin: {} };
+    let d0 = Infinity, d1 = -1; for (const r of idx) { if (R.D[r] < d0) d0 = R.D[r]; if (R.D[r] > d1) d1 = R.D[r]; }
+    const span = d1 >= d0 ? d1 - d0 + 1 : 0;
     for (const k of [7, 30]) {
-      const h = HORIZONS.indexOf(k); let loss = 0, n = 0, in80 = 0, in50 = 0, lo5 = 0, hi95 = 0;
-      for (const r of testIdx) { const b = bands(M, 1, R.sg[r], k), y = Math.exp(Z[h][r] * R.sg[r]); const qs = [b.p05, b.p10, b.p25, b.p50, b.p75, b.p90, b.p95];
-        PROBS.forEach((p, j) => { const d = Math.log(y) - Math.log(qs[j]); loss += d * (p - (d < 0 ? 1 : 0)); }); n++;
-        if (y >= b.p10 && y <= b.p90) in80++; if (y >= b.p25 && y <= b.p75) in50++; if (y < b.p05) lo5++; if (y > b.p95) hi95++; }
-      v.bands[k] = { n, pinball: rd(loss / n / PROBS.length * 100, 4), in80: rd(in80 / n, 3), in50: rd(in50 / n, 3), below05: rd(lo5 / n, 3), above95: rd(hi95 / n, 3) };
+      const h = HORIZONS.indexOf(k); let loss = 0, n = 0, wLog = 0, wPct = 0, missSum = 0, missSig = 0;
+      const below = PROBS.map(() => 0), dayOf = new Set(), coins = new Set(), missDays = new Set();
+      const S80 = new Float64Array(span), S50 = new Float64Array(span), S05 = new Float64Array(span), S95 = new Float64Array(span), CN = new Float64Array(span), missPct = [];
+      for (const r of idx) { const b = bands(M, 1, R.sg[r], k), y = Math.exp(Z[h][r] * R.sg[r]), qs = [b.p05, b.p10, b.p25, b.p50, b.p75, b.p90, b.p95], d = R.D[r] - d0;
+        PROBS.forEach((p, j) => { const e = Math.log(y) - Math.log(qs[j]); loss += e * (p - (e < 0 ? 1 : 0)); if (y < qs[j]) below[j]++; }); n++;
+        if (!detail) continue;
+        CN[d]++; if (y >= b.p10 && y <= b.p90) S80[d]++; if (y >= b.p25 && y <= b.p75) S50[d]++; if (y < b.p05) S05[d]++; if (y > b.p95) S95[d]++;
+        wLog += Math.log(b.p90 / b.p10); wPct += (b.p90 - b.p10) / b.p50; dayOf.add(R.D[r]); coins.add(R.S[r].sym);
+        if (y < b.p10) { missPct.push(y / b.p10 - 1); missSum += y / b.p10 - 1; missSig += Math.log(b.p10 / y) / (R.sg[r] * Math.sqrt(k)); missDays.add(R.D[r]); } }
+      v.bands[k] = { n, pinball: rd(loss / n / PROBS.length * 100, 4) };
+      if (!detail) continue;
+      const tot = a => a.reduce((x, y) => x + y, 0), ci = a => blockCI(a, CN, Math.max(k, 5)).map(x => rd(x, 3));
+      missPct.sort((a, b) => a - b);
+      Object.assign(v.bands[k], { in80: rd(tot(S80) / n, 3), in50: rd(tot(S50) / n, 3), below05: rd(tot(S05) / n, 3), above95: rd(tot(S95) / n, 3),
+        // nominal vs observed: for each quantile line, the share of outcomes that closed below it (should equal the line's own number)
+        coverage: PROBS.map((p, j) => ({ nominal: p, observed: rd(below[j] / n, 3) })),
+        // uncertainty that respects dependence: neighbouring days and coins on the same day are not separate observations.
+        // Whole blocks of calendar days are resampled (block = the horizon); `periods` is how many non-overlapping
+        // windows the stretch really holds.
+        ci95: { in80: ci(S80), in50: ci(S50), below05: ci(S05), above95: ci(S95), method: `block bootstrap over calendar days, block ${Math.max(k, 5)} days, 600 resamples` },
+        samples: { forecasts: n, days: dayOf.size, coins: coins.size, periods: Math.floor(dayOf.size / k) },
+        width: { meanLog80: rd(wLog / n, 4), meanPct80: rd(wPct / n * 100, 1) },      // width of the 80% band: ln(p90/p10), and (p90 − p10) / median in %
+        // outcomes that closed under the 10% line: how many (nominal 10%), on how many separate days, and how far under
+        downside: { below10: rd(missPct.length / n, 3), days: missDays.size, meanMissPct: rd(missPct.length ? missSum / missPct.length * 100 : null, 1), medianMissPct: rd(missPct.length ? quant(missPct, 0.5) * 100 : null, 1),
+          worstMissPct: rd(missPct.length ? missPct[0] * 100 : null, 1), meanMissSigma: rd(missPct.length ? missSig / missPct.length : null, 2) } });
       const edges = [0, 0.02, 0.05, 0.10, 0.20, 0.35, 0.50, 0.70, 0.90, 1.0001];
       for (const [side, dists] of [['down', [-0.05, -0.10, -0.15, -0.20, -0.30, -0.40]], ['up', [0.05, 0.10, 0.20, 0.30, 0.50]]]) {
         const acc = edges.slice(1).map(() => ({ p: 0, y: 0, n: 0 }));
-        for (const r of testIdx) for (const d of dists) { const pr = touchProb(M, 1, 1 + d, R.sg[r], k), x = Math.abs(Math.log(1 + d)) / R.sg[r], hit = side === 'down' ? (-MN[h][r] >= x ? 1 : 0) : (MX[h][r] >= x ? 1 : 0);
+        for (const r of idx) for (const d of dists) { const pr = touchProb(M, 1, 1 + d, R.sg[r], k), x = Math.abs(Math.log(1 + d)) / R.sg[r], hit = side === 'down' ? (-MN[h][r] >= x ? 1 : 0) : (MX[h][r] >= x ? 1 : 0);
           const bi = edges.findIndex((e, j) => j > 0 && pr < e) - 1; acc[bi].p += pr; acc[bi].y += hit; acc[bi].n++; }
         v.touch[`${side}${k}`] = acc.map((a, j) => ({ bin: `${Math.round(edges[j] * 100)}–${Math.round(Math.min(1, edges[j + 1]) * 100)}%`, predicted: rd(a.n ? a.p / a.n : null, 3), realised: rd(a.n ? a.y / a.n : null, 3), n: a.n }));
       }
     }
+    if (!detail) return v;
     for (const sym of ['BTC', 'ETH', ...config.holdings.filter(s => s !== 'ETH' && s !== 'BTC')]) {
-      const idx = testIdx.filter(r => R.S[r].sym === sym); if (idx.length < 100) continue; v.byCoin[sym] = {};
-      for (const k of [7, 30]) { const h = HORIZONS.indexOf(k); let in80 = 0; const tp = {};
-        for (const r of idx) { const b = bands(M, 1, R.sg[r], k), y = Math.exp(Z[h][r] * R.sg[r]); if (y >= b.p10 && y <= b.p90) in80++; }
-        for (const d of [-0.10, -0.20, -0.30, 0.10, 0.20]) { let ps = 0, ys = 0; for (const r of idx) { const x = Math.abs(Math.log(1 + d)) / R.sg[r]; ps += touchProb(M, 1, 1 + d, R.sg[r], k); ys += d < 0 ? (-MN[h][r] >= x ? 1 : 0) : (MX[h][r] >= x ? 1 : 0); } tp[`${d > 0 ? '+' : ''}${d * 100}%`] = { predicted: rd(ps / idx.length, 3), realised: rd(ys / idx.length, 3) }; }
-        v.byCoin[sym][k] = { n: idx.length, in80: rd(in80 / idx.length, 3), touch: tp }; }
+      const sub = idx.filter(r => R.S[r].sym === sym); if (sub.length < 100) continue; v.byCoin[sym] = {};
+      for (const k of [7, 30]) { const h = HORIZONS.indexOf(k); let in80 = 0, lo5 = 0; const tp = {};
+        for (const r of sub) { const b = bands(M, 1, R.sg[r], k), y = Math.exp(Z[h][r] * R.sg[r]); if (y >= b.p10 && y <= b.p90) in80++; if (y < b.p05) lo5++; }
+        for (const d of [-0.10, -0.20, -0.30, 0.10, 0.20]) { let ps = 0, ys = 0; for (const r of sub) { const x = Math.abs(Math.log(1 + d)) / R.sg[r]; ps += touchProb(M, 1, 1 + d, R.sg[r], k); ys += d < 0 ? (-MN[h][r] >= x ? 1 : 0) : (MX[h][r] >= x ? 1 : 0); } tp[`${d > 0 ? '+' : ''}${d * 100}%`] = { predicted: rd(ps / sub.length, 3), realised: rd(ys / sub.length, 3) }; }
+        v.byCoin[sym][k] = { n: sub.length, periods: Math.floor(sub.length / k), in80: rd(in80 / sub.length, 3), below05: rd(lo5 / sub.length, 3), touch: tp }; }
     }
-    // plan reliability: predicted P(target first) for the config plan vs what happened, TEST
-    { let pp = 0, ps = 0, yt = 0, ys = 0, n = 0; const h = HORIZONS.indexOf(planK);
-      for (const r of testIdx) { const S = R.S[r], i = R.i[r], pl = planFor(S.c[i], S.atr[i], P); if (!pl || Number.isNaN(planAll[r])) continue; const o = planOdds(M, { entry: pl.entry, stop: pl.stop, target: pl.target, sigma: R.sg[r], k: planK }); if (!o) continue;
-        pp += o.pTarget; ps += o.pStop; if (planAll[r] >= P.targetAtr / P.stopAtr - 1e-9) yt++; if (planAll[r] <= -1 + 1e-9) ys++; n++; }
-      v.plan = { n, predictedTarget: rd(pp / n, 3), realisedTarget: rd(yt / n, 3), predictedStop: rd(ps / n, 3), realisedStop: rd(ys / n, 3) }; void h; }
+    // plan reliability: predicted P(target first) for the config plan vs what happened
+    { let pp = 0, ps = 0, yt = 0, ys = 0, n = 0, ev = 0, rr = 0;
+      for (const r of idx) { const S = R.S[r], i = R.i[r], pl = planFor(S.c[i], S.atr[i], P); if (!pl || Number.isNaN(planAll[r])) continue; const o = planOdds(M, { entry: pl.entry, stop: pl.stop, target: pl.target, sigma: R.sg[r], k: planK }); if (!o) continue;
+        pp += o.pTarget; ps += o.pStop; ev += o.expR; rr += planAll[r]; if (planAll[r] >= P.targetAtr / P.stopAtr - 1e-9) yt++; if (planAll[r] <= -1 + 1e-9) ys++; n++; }
+      v.plan = { n, predictedTarget: rd(pp / n, 3), realisedTarget: rd(yt / n, 3), predictedStop: rd(ps / n, 3), realisedStop: rd(ys / n, 3), predictedR: rd(ev / n, 3), realisedR: rd(rr / n, 3) }; }
     return v;
   }
-  const vPooled = validate('pooled'), vBucket = validate('bucketed');
+  // 1. fit both kinds of table on TRAIN; 2. choose on VALIDATION; 3. refit the chosen kind on everything before the
+  // split and score it ONCE on TEST; 4. the tables that ship are fitted on all complete samples (most data) — their
+  // only out-of-sample test is the live ledger, and the report says so.
+  const fTrain = fitModel(trainIdx);
+  const sel = { pooled: validate(fTrain, 'pooled', valIdx, false), bucketed: validate(fTrain, 'bucketed', valIdx, false) };
   const score = v => v.bands[7].pinball + v.bands[30].pinball;
-  const mode = score(vBucket) < score(vPooled) ? 'bucketed' : 'pooled';
-  log(`forecast validation (TRAIN → TEST): pooled pinball ${score(vPooled).toFixed(4)} vs volatility-bucketed ${score(vBucket).toFixed(4)} → using ${mode}`);
+  const mode = valIdx.length && score(sel.bucketed) < score(sel.pooled) ? 'bucketed' : 'pooled';
+  log(`forecast tables: TRAIN ${trainIdx.length} samples (${purgedTrain} purged) → VALIDATION ${valIdx.length} (${purgedPre} purged before the split): pooled pinball ${score(sel.pooled).toFixed(4)} vs volatility-bucketed ${score(sel.bucketed).toFixed(4)} → ${mode}`);
+  const fPre = fitModel(preIdx), vTest = validate(fPre, mode, testIdx, true);
+  log(`…refitted on everything before the split (${preIdx.length} samples) and scored once on TEST (${testIdx.length}): pinball ${score(vTest).toFixed(4)}, 80% band held ${vTest.bands[7].in80} (7d) / ${vTest.bands[30].in80} (30d)`);
   const fAll = fitModel(allIdx);
+  const dOf = D => isoDay(days[Math.max(0, Math.min(T - 1, D))]);
+  const maxD = idx => { let m = -1; for (const r of idx) if (R.D[r] > m) m = R.D[r]; return m; }, minD = idx => { let m = T; for (const r of idx) if (R.D[r] < m) m = R.D[r]; return m; };
   const forecast = { mode, probs: PROBS, horizons: HORIZONS, sigmaCuts: fAll.sigmaCuts, pooled: fAll.pooled, buckets: fAll.buckets,
-    validation: { note: 'tables fitted on data before the split, scored on data after it', split: config.calibration.split, chosen: mode, pooled: vPooled, bucketed: vBucket } };
+    fittedOn: { samples: allIdx.length, through: dOf(maxD(allIdx)), note: 'the shipped tables use every sample with a complete forward window; they are not the tables scored below — those were fitted on data before the split only' },
+    validation: { note: 'kind of table chosen on VALIDATION (tables fitted on TRAIN); the choice was then refitted on all data before the split and scored once on TEST',
+      split: CAL.split, chosen: mode,
+      procedure: { purgeDays: KMAX, train: { from: dOf(minD(trainIdx)), through: dOf(valD - KMAX - 1), samples: trainIdx.length, purged: purgedTrain },
+        validation: { from: CAL.validationFrom, through: dOf(splitD - KMAX - 1), samples: valIdx.length, purged: purgedPre },
+        test: { from: CAL.split, through: dOf(maxD(testIdx)), samples: testIdx.length, fittedOnSamples: preIdx.length },
+        winsorisation: winsor, sigmaCuts: { train: fTrain.sigmaCuts, beforeSplit: fPre.sigmaCuts, shipped: fAll.sigmaCuts } },
+      selection: { on: 'validation', metric: 'pinball loss, 7d + 30d', pooled: rd(score(sel.pooled), 4), bucketed: rd(score(sel.bucketed), 4), chosen: mode },
+      [mode]: vTest } };
 
   /* ───────── 7. write ───────── */
   const sizeByYear = {}; for (let D = 0; D < T; D++) if (mkt[D]) sizeByYear[new Date(days[D]).getUTCFullYear()] = mkt[D].n;
+  // which coins were "the market" on each day: one hash over the whole point-in-time universe
+  const uni = new Map(); for (let r = 0; r < N; r++) { if (!uni.has(R.D[r])) uni.set(R.D[r], []); uni.get(R.D[r]).push(R.S[r].sym); }
+  const universeHash = sha([...uni].sort((a, b) => a[0] - b[0]).map(([D, a]) => `${isoDay(days[D])}:${a.sort().join(',')}`).join('\n'));
   const model = {
-    generatedAt: new Date(NOW).toISOString(), engineVersion: config.version, fittedFrom: isoDay(days.find((_, D) => mkt[D])), fittedThrough: isoDay(lastT), split: config.calibration.split,
+    generatedAt: new Date(NOW).toISOString(), engineVersion: config.version, fittedFrom: isoDay(days.find((_, D) => mkt[D])), fittedThrough: isoDay(lastT), split: CAL.split,
     sample: { memberDays: N, days: mkt.filter(Boolean).length, series: seriesList.length, universeSizeAtYearEnd: sizeByYear, forecastSamples: allIdx.length },
-    config: { universe: config.universe, rank: config.rank, regime: config.regime, plan: config.plan, signal: config.signal },
+    config: rulesOf(config),
+    // What this model is and what it was built from. builtAt = when the build ran; dataThrough = the last closed daily
+    // candle it saw (they differ whenever a model is built as of a past date, or days after its data ends).
+    provenance: { builtAt: BUILT_AT, dataThrough: isoDay(lastT), engineVersion: config.version, engineCommit: engineCommit(ROOT), configHash: configHashOf(config),
+      inputHash: sha(Object.keys(INPUTS).sort().map(k => `${k}:${INPUTS[k]}`).join('\n')), inputSeries: Object.keys(INPUTS).length, universeHash,
+      calibration: { start: CAL.start, validationFrom: CAL.validationFrom, split: CAL.split, purgeDays: KMAX }, modelHash: null },
     rank, market, events, forecast, signal,
   };
+  model.provenance.modelHash = modelHashOf(model);
   fs.mkdirSync(OUT, { recursive: true });
   fs.writeFileSync(path.join(OUT, 'model.js'), '// GENERATED by scripts/calibrate.js — measurements, not settings. Do not edit by hand; re-run `npm run calibrate`.\nexport default ' + JSON.stringify(model) + ';\n');
   fs.writeFileSync(path.join(OUT, 'REPORT.md'), report(model));
@@ -398,9 +470,12 @@ async function main() {
 function report(m) {
   const f = (x, d = 2) => (x === null || x === undefined ? '—' : (x >= 0 ? '+' : '') + x.toFixed(d)), pc = x => (x === null || x === undefined ? '—' : (x * 100).toFixed(0) + '%');
   const L = [];
+  const PV = m.provenance || {};
   L.push(`# PrecisionTimer model — measured ${m.generatedAt.slice(0, 10)}`, '',
+    `Built ${String(PV.builtAt || m.generatedAt).slice(0, 16).replace('T', ' ')} UTC from daily candles through ${PV.dataThrough || m.fittedThrough} · engine ${m.engineVersion}${PV.engineCommit ? ' (' + PV.engineCommit.slice(0, 12) + (PV.engineCommit.endsWith('+uncommitted') ? ', with uncommitted changes' : '') + ')' : ''}`,
+    `model ${String(PV.modelHash || '').slice(0, 16)} · rules ${String(PV.configHash || '').slice(0, 16)} · inputs ${String(PV.inputHash || '').slice(0, 16)} (${PV.inputSeries ?? '?'} series) · universe ${String(PV.universeHash || '').slice(0, 16)}`, '',
     `History ${m.fittedFrom} → ${m.fittedThrough} · ${m.sample.memberDays.toLocaleString('en-US')} coin-days · ${m.sample.days} days · universe = top ${m.config.universe.size} by 30-day median $ volume, re-selected every day.`,
-    `"Since ${m.split.slice(0, 4)}" = from ${m.split} on. For the range, touch and plan tables (section 4) that is a true out-of-sample test: they were fitted on the earlier data and scored on the later.`,
+    `"Since ${m.split.slice(0, 4)}" = from ${m.split} on. For the range, touch and plan tables (section 4) that is an out-of-sample test: they were fitted on earlier data only, the kind of table was chosen on a separate stretch, and samples whose outcome window crossed a boundary were dropped.`,
     `For the rules themselves (which rank factors, the trend facts, the event definitions) it is weaker — they were picked with the whole history in view, so read those columns as "it also held in the later period". The only fully independent test is the live scorecard.`, '',
     `## 1. Rank (${m.rank.factors.join(' + ')}) — average return over the same-day universe, %`, '',
     '| horizon | period | worst fifth | 2nd | 3rd | 4th | best fifth | best − worst [95% CI] |', '|---|---|---|---|---|---|---|---|');
@@ -432,14 +507,22 @@ function report(m) {
         '| coin | entry | trades | winners | median result | median deepest dip before the exit | signal without the flush entry: CAGR / max DD, and since the split |', '|---|---|---|---|---|---|---|');
       for (const [sym, c] of rows) for (const k of ['rsi', 'flush']) { const b = c.capitulation.byEntry[k]; if (k === 'flush' && !FL) continue;
         L.push(`| ${sym} | ${k === 'rsi' ? 'turn' : 'flush'} | ${b.n} | ${b.n ? pc(b.hit) : '—'} | ${b.n ? f(b.medianPct, 1) + '%' : '—'} | ${b.n ? f(b.medianDipPct, 1) + '%' : '—'} | ${k === 'flush' && c.noFlush ? `${f(c.noFlush.all.cagrPct, 0)}% / ${f(c.noFlush.all.maxDrawdownPct, 0)}%, ${c.noFlush.test ? `${f(c.noFlush.test.cagrPct, 0)}% / ${f(c.noFlush.test.maxDrawdownPct, 0)}%` : '—'}` : ''} |`); } } }
-  L.push('', `## 4. Ranges and touch probabilities — out-of-sample check: fitted before ${m.split}, scored after (tables: ${m.forecast.mode})`, '',
-    '| horizon | 80% band held | 50% band held | closed below the 5% line | closed above the 95% line |', '|---|---|---|---|---|');
-  for (const k of [7, 30]) L.push(`| ${k}d | ${pc(V.bands[k].in80)} | ${pc(V.bands[k].in50)} | ${pc(V.bands[k].below05)} | ${pc(V.bands[k].above95)} |`);
+  const VV = m.forecast.validation, PR = VV.procedure, SEL = VV.selection, ci = a => (a && a[0] !== null ? `[${pc(a[0])}–${pc(a[1])}]` : '');
+  L.push('', `## 4. Ranges and touch probabilities — purged out-of-sample check (tables: ${m.forecast.mode})`, '');
+  if (PR) L.push(`How it was done. Fitted on ${PR.train.from} → ${PR.train.through} (${PR.train.samples.toLocaleString('en-US')} coin-days). The kind of table — one pooled table, or one per volatility bucket — was chosen on ${PR.validation.from} → ${PR.validation.through} (${PR.validation.samples.toLocaleString('en-US')}): pooled ${SEL.pooled} vs bucketed ${SEL.bucketed} (pinball loss, lower is better) → **${SEL.chosen}**. That choice was refitted on everything before ${m.split} (${PR.test.fittedOnSamples.toLocaleString('en-US')}) and scored once on ${PR.test.from} → ${PR.test.through} (${PR.test.samples.toLocaleString('en-US')}), below. Samples whose ${PR.purgeDays}-day outcome window crossed a boundary were dropped from the earlier side (${PR.train.purged.toLocaleString('en-US')} and ${PR.validation.purged.toLocaleString('en-US')}).`, '',
+    `The tables that ship are fitted on every complete sample through ${m.forecast.fittedOn ? m.forecast.fittedOn.through : m.fittedThrough} — more data, but not the tables scored here. Their only out-of-sample test is the live ledger.`, '');
+  L.push('| horizon | 80% band held [95% CI] | 50% band held | closed below the 5% line [95% CI] | closed above the 95% line | average width of the 80% band | forecasts · days · separate periods |', '|---|---|---|---|---|---|---|');
+  for (const k of [7, 30]) { const b = V.bands[k]; L.push(`| ${k}d | ${pc(b.in80)} ${b.ci95 ? ci(b.ci95.in80) : ''} | ${pc(b.in50)} ${b.ci95 ? ci(b.ci95.in50) : ''} | ${(b.below05 * 100).toFixed(1)}% ${b.ci95 ? ci(b.ci95.below05) : ''} | ${(b.above95 * 100).toFixed(1)}% | ${b.width ? b.width.meanPct80 + '% of the median' : '—'} | ${b.samples ? `${b.samples.forecasts.toLocaleString('en-US')} · ${b.samples.days} · ${b.samples.periods}` : b.n} |`); }
+  if (V.bands[7].coverage) { L.push('', 'Nominal vs observed — share of outcomes that closed below each line (it should equal the line\'s own number):', '', '| horizon | ' + m.forecast.probs.map(p => Math.round(p * 100) + '% line').join(' | ') + ' |', '|---|' + m.forecast.probs.map(() => '---').join('|') + '|');
+    for (const k of [7, 30]) L.push(`| ${k}d | ` + V.bands[k].coverage.map(c => (c.observed * 100).toFixed(1) + '%').join(' | ') + ' |');
+    L.push('', 'The intervals resample whole blocks of calendar days: forecasts made on neighbouring days, and for different coins on the same day, are not separate observations. "Separate periods" is how many non-overlapping windows the test stretch holds — the honest sample size for a statement about the horizon.');
+    L.push('', 'Downside misses (outcomes under the 10% line, which should happen 10% of the time):', '');
+    for (const k of [7, 30]) { const d = V.bands[k].downside; L.push(`- ${k}d: ${(d.below10 * 100).toFixed(1)}% of forecasts, on ${d.days} separate days; when it missed, the close was a median ${d.medianMissPct}% under the line (mean ${d.meanMissPct}%, worst ${d.worstMissPct}%)`); } }
   L.push('', 'Touch probability — predicted vs realised (levels 5–50% away from spot):', '');
   for (const key of ['down7', 'down30', 'up7', 'up30']) L.push(`- ${key}: ` + V.touch[key].filter(b => b.n > 200).map(b => `${Math.round(b.predicted * 100)}→${Math.round(b.realised * 100)}`).join(' · '));
-  L.push('', 'By coin (80% band held; touch predicted → realised):', '');
-  for (const [sym, o] of Object.entries(V.byCoin)) L.push(`- ${sym}: 7d ${pc(o[7].in80)}, 30d ${pc(o[30].in80)}; 30d touch ` + Object.entries(o[30].touch).map(([d, t]) => `${d} ${Math.round(t.predicted * 100)}→${Math.round(t.realised * 100)}`).join(', '));
-  L.push('', `Plan odds (config plan, ${m.events.plan.maxDays}d): target first predicted ${pc(V.plan.predictedTarget)} vs realised ${pc(V.plan.realisedTarget)}; stop first ${pc(V.plan.predictedStop)} vs ${pc(V.plan.realisedStop)}.`, '');
+  L.push('', 'By coin (80% band held · closed below the 5% line; touch predicted → realised). One coin gives about ' + (V.byCoin.BTC ? V.byCoin.BTC[30].periods : '35') + ' separate 30-day periods, so these are indications, not measurements:', '');
+  for (const [sym, o] of Object.entries(V.byCoin)) L.push(`- ${sym}: 7d ${pc(o[7].in80)} · ${o[7].below05 === undefined ? '—' : (o[7].below05 * 100).toFixed(1) + '%'}, 30d ${pc(o[30].in80)} · ${o[30].below05 === undefined ? '—' : (o[30].below05 * 100).toFixed(1) + '%'}; 30d touch ` + Object.entries(o[30].touch).map(([d, t]) => `${d} ${Math.round(t.predicted * 100)}→${Math.round(t.realised * 100)}`).join(', '));
+  L.push('', `Plan odds (config plan, ${m.events.plan.maxDays}d): target first predicted ${pc(V.plan.predictedTarget)} vs realised ${pc(V.plan.realisedTarget)}; stop first ${pc(V.plan.predictedStop)} vs ${pc(V.plan.realisedStop)}${V.plan.predictedR !== undefined ? `; expectancy predicted ${f(V.plan.predictedR, 3)}R vs realised ${f(V.plan.realisedR, 3)}R (before costs)` : ''}. The plan tables were too optimistic out of sample; the calculator says so next to every answer.`, '');
   return L.join('\n');
 }
 

@@ -78,3 +78,38 @@ test('scan: fails loudly when data is incomplete or stale, and leaves the previo
   await assert.rejects(runScan({ client: { ...stale, tickers: stale.tickers.bind(stale), daily: (s, l) => stale.daily(s, l, END - 3 * DAY) }, now: END + 2 * DAY, dataDir: dir, config: cfg, model }), /stale data/);
   assert.ok(!fs.existsSync(path.join(dir, 'board.json')));
 });
+
+/* ───────── forward results by version (audit of 19 Dec 2026, stage 3) ───────── */
+import { versionOf } from '../engine/ledger.js';
+import { fileURLToPath as _f } from 'node:url';
+
+test('scorecard: forward results are kept apart by the version that made the forecast; untagged history is "unknown"', () => {
+  const V1 = '16.0.0|aaaaaaaa|bbbbbbbb', V2 = '16.0.0|aaaaaaaa|cccccccc';   // same engine and rules, a re-measured model
+  const band = (day, v, hit) => [{ type: 'bands', id: `bands|${day}|ETH|7`, day, due: day, sym: 'ETH', k: 7, ref: 100, sigma: 0.03, q: { p05: 80, p10: 85, p25: 92, p50: 100, p75: 108, p90: 118, p95: 125 }, ...(v ? { v } : {}) },
+    { type: 'score', ref: `bands|${day}|ETH|7`, kind: 'bands', day, sym: 'ETH', horizon: 7, close: hit ? 100 : 70, in80: hit, in50: hit, below05: !hit, above95: false, ret: hit ? 0 : -0.3 }];
+  const mkt = (day, eth, v) => ({ type: 'market', id: `market|${day}`, day, trend: 0, gate: 'OFF', btc: 50000, eth, ...(v ? { v } : {}) });
+  const sig = (day, x, close, v) => ({ type: 'signal', id: `signal|${day}`, day, coins: [['ETH', x, 'HOLD', close]], ...(v ? { v } : {}) });
+  const L = [
+    ...band('2026-12-01', null, true), ...band('2026-12-02', null, false),                                  // written before tags existed
+    ...band('2026-12-03', V1, true), ...band('2026-12-04', V1, true), ...band('2026-12-05', V1, true), ...band('2026-12-06', V1, false),
+    ...band('2026-12-07', V2, false),
+    mkt('2026-12-01', 100), mkt('2026-12-02', 110), mkt('2026-12-03', 121, V1), mkt('2026-12-04', 121, V1), mkt('2026-12-05', 133.1, V2),
+    sig('2026-12-01', 1, 100), sig('2026-12-02', 1, 110), sig('2026-12-03', 0.5, 121, V1), sig('2026-12-04', 0.5, 121, V1), sig('2026-12-05', 0, 133.1, V2),
+  ];
+  const card = scorecard(L);
+  assert.deepEqual(card.versions.sort(), ['unknown', V1, V2].sort()); assert.equal(versionOf({}), 'unknown');
+  // pooled, as before — and the same seven forecasts split three ways
+  assert.deepEqual([card.bands[7].n, card.bands[7].in80], [7, 0.571]);
+  assert.deepEqual([card.byVersion.unknown.bands[7].n, card.byVersion.unknown.bands[7].in80], [2, 0.5]);
+  assert.deepEqual([card.byVersion[V1].bands[7].n, card.byVersion[V1].bands[7].in80, card.byVersion[V1].model], [4, 0.75, 'bbbbbbbb']);
+  assert.deepEqual([card.byVersion[V2].bands[7].n, card.byVersion[V2].bands[7].in80, card.byVersion[V2].engine], [1, 0, '16.0.0']);
+  // a day's result belongs to the version that issued the close it starts from: the last "unknown" day ends on V1's first close
+  assert.deepEqual(card.byVersion.unknown.signal.ETH, { days: 2, holdPct: 21, signalPct: 21, changes: 0 });       // 100 → 110 → 121, fully in
+  assert.deepEqual(card.byVersion[V1].signal.ETH, { days: 2, holdPct: 10, signalPct: 5, changes: 0 });            // 121 → 121 → 133.1 at half size
+  assert.equal(card.byVersion[V2].signal, null, 'one close is not a result yet');
+  assert.deepEqual([card.byVersion.unknown.daysLogged, card.byVersion[V1].daysLogged, card.byVersion[V2].daysLogged, card.daysLogged], [2, 2, 1, 5]);
+  // the published record as it stands: every line is from before the tags, and the split reproduces the pooled figures exactly
+  const frozen = fs.readFileSync(path.join(path.dirname(_f(import.meta.url)), '../docs/audit/2026-12-19/frozen/ledger.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l)), fc = scorecard(frozen);
+  assert.deepEqual(fc.versions, ['unknown']); assert.deepEqual(fc.byVersion.unknown.bands, fc.bands); assert.deepEqual(fc.byVersion.unknown.signal, fc.signal); assert.deepEqual(fc.byVersion.unknown.rank, fc.rank);
+  assert.deepEqual([fc.bands[7].n, fc.bands[7].in80, fc.bands[30].n, fc.bands[30].in80, fc.signal.ETH.signalPct, fc.signal.ETH.holdPct, fc.signal.BTC.signalPct, fc.signal.BTC.holdPct], [495, 0.721, 150, 0.533, 0.33, -7.99, -4.66, -22.96]);
+});

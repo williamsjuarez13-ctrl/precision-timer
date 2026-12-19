@@ -19,7 +19,6 @@
 // place — where the page shows its age.
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DAY, buildSeries, splitSegments } from '../engine/series.js';
 import { indexAt } from '../engine/board.js';
@@ -27,6 +26,8 @@ import { fetchBoard } from '../engine/live.js';
 import { entriesFor, scoreDue, scorecard } from '../engine/ledger.js';
 import { adoptBook, advanceBook, applyIssued, nextFor } from '../engine/issued.js';
 import { emptyOutbox, enqueue, recover, deliver, health, feedOf, markPublished } from '../engine/outbox.js';
+import { sha, versionsOf, versionTag } from './provenance.js';
+export { versionsOf } from './provenance.js';
 import { DETECTORS } from '../engine/detectors.js';
 import { makeClient } from '../engine/data.js';
 
@@ -58,12 +59,6 @@ export async function deliverOutbox({ dataDir, notify, now = () => Date.now(), p
   return { results, health: writeDelivery(dataDir, box, now(), channel) };
 }
 const readLines = f => { try { return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { return []; } };
-const sha = x => crypto.createHash('sha256').update(typeof x === 'string' ? x : JSON.stringify(x)).digest('hex');
-// What produced a decision: the engine version (and commit, when the Action provides it), and hashes of the rules and
-// of the measured model. Stored with every issued close and, in short form, on every ledger line.
-export const versionsOf = (config, model) => ({ engine: config.version, commit: process.env.GITHUB_SHA || null,
-  config: sha({ universe: config.universe, rank: config.rank, regime: config.regime, plan: config.plan, signal: config.signal }).slice(0, 16),
-  model: sha(model).slice(0, 16), modelFittedThrough: model.fittedThrough || null });
 // Hash of the closed candles behind a decision — per symbol, then one over the list — up to and including `day`.
 // The window is the last HASH_BARS candles: every data path returns at least that many (the direct fetch 1,000 for BTC
 // and ETH and 420 for the rest, the proxy at most 500), so the same candles hash the same whichever path delivered
@@ -168,7 +163,7 @@ export async function runScan({ client, now: nowArg, dataDir, config, model, not
   // 4. ledger so far
   const state = readJson(F('state.json'), { runs: 0, sent: [], tiers: {}, touchAlerted: {}, lastPrice: {} });
   const lines = readLines(F('ledger.jsonl')), have = new Set(lines.map(l => l.id).filter(Boolean)), append = [];
-  const nowIso = new Date(now).toISOString(), V = versionsOf(config, model), vTag = `${V.engine}|${V.config.slice(0, 8)}|${V.model.slice(0, 8)}`;
+  const nowIso = new Date(now).toISOString(), V = versionsOf(config, model), vTag = versionTag(V);
   const tOf = d => Date.parse(d + 'T00:00:00Z');
 
   // 4a. THE ISSUED BOOK — what was published at each close, carried forward one close at a time. The board built above

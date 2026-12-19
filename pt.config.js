@@ -4,7 +4,9 @@
 // changing those run the "PrecisionTimer calibrate" workflow (Actions tab) to re-measure the model.
 
 export default {
-  version: '14.0.0',
+  // 16 = the audited engine (issued book, delivery outbox, purged validation). 14.1 and 15 were never published; their
+  // numbers are not reused, so no ledger line can be mistaken for them.
+  version: '16.0.0',
 
   // Where the hourly scan stores its output (board, ledger, scorecard). The page reads it from here.
   repo: 'williamsjuarez13-ctrl/precision-timer',
@@ -35,6 +37,8 @@ export default {
                                    // row before the gate turns ON (1 = off). Exits are never delayed. Tested 3-7: all better than 1
                                    // since 2022 in both universes, no period worse (docs/EVIDENCE.md, section 8)
     washoutMedianRsi: 35,          // whole-market oversold flag
+    minBreadthMembers: 20,         // the breadth fact needs at least this many coins measured; fewer = unknown, not false
+                                   // (and unknown, too, when coins that failed to load could have tipped it — engine/regime.js)
   },
 
   // ── Daily signal (engine/signal.js): extra half-size tranche bought on capitulation while the gate is OFF ──
@@ -114,8 +118,12 @@ export default {
   // ── Measurement ────────────────────────────────────────────────────────────────────────────────
   calibration: {
     start: '2018-01-01',            // history used
-    split: '2024-01-01',            // forecast tables are fitted before this date and scored after it;
-                                    // every other statistic is reported separately for the period since
+    validationFrom: '2023-01-01',   // forecast tables: fitted on the data before this date; the KIND of table (one pooled
+                                    // table, or one per volatility bucket) is chosen on the stretch from here to `split`…
+    split: '2024-01-01',            // …and that choice is scored once on the data from here on, which chooses nothing.
+                                    // Every other statistic is reported separately for the period since.
+    // A sample whose forward window crosses one of the two dates is dropped from the earlier side ("purged"), so no
+    // table is ever fitted on prices from the period it is later scored on (scripts/calibrate.js, section 6).
   },
 
   // ── Data sources (tried in order; all are public market data, no keys) ─────────────────────────

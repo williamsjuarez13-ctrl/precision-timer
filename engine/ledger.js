@@ -73,12 +73,35 @@ export async function scoreDue(lines, lastClosed, closeOn, barsBetween) {
 }
 
 // Aggregate the ledger into the scorecard the page shows next to the backtest's expectations.
+//
+// Forward results are also kept apart BY VERSION (out.byVersion): every entry written by engine 16 or later carries
+// v = "engine|rules|model" — the engine version and the hashes of the rules and of the measured model that produced
+// it. A result belongs to the version that made the forecast, not to whichever one was running when it matured.
+// Entries from before the tag existed are grouped as "unknown": which engine and model produced them was not recorded,
+// and nothing is guessed. The top-level figures stay what they always were — everything, pooled — and say so.
+export const versionOf = line => (line && line.v) || 'unknown';
 export function scorecard(lines) {
+  const all = scoreSet(lines), byId = new Map(lines.filter(l => l.type !== 'score' && l.id).map(l => [l.id, l]));
+  const tagOfScore = sc => versionOf(byId.get(sc.ref));
+  const tags = [...new Set(lines.filter(l => l.type !== 'score' && l.type !== 'migration' && l.type !== 'correction').map(versionOf))];
+  all.byVersion = {};
+  for (const tag of tags) {
+    const sub = lines.filter(l => (l.type === 'score' ? tagOfScore(l) === tag : versionOf(l) === tag));
+    // the close that ends this version's last day comes from the next line, whoever wrote it: used as a price only
+    for (const type of ['market', 'signal']) { const mine = sub.filter(l => l.type === type).map(l => l.day).sort(), last = mine[mine.length - 1];
+      const next = last && lines.filter(l => l.type === type && l.day > last).sort((a, b) => (a.day < b.day ? -1 : 1))[0]; if (next) sub.push({ ...next, closeOnly: true }); }
+    const [engine, rules, model] = tag === 'unknown' ? [null, null, null] : tag.split('|');
+    all.byVersion[tag] = { engine, rules, model, ...scoreSet(sub) };
+  }
+  all.versions = tags;
+  return all;
+}
+function scoreSet(lines) {
   const entries = new Map(lines.filter(l => l.type !== 'score').map(l => [l.id, l]));
   const sc = lines.filter(l => l.type === 'score');
   const out = { firstDay: null, lastDay: null, daysLogged: 0, bands: {}, rank: {}, events: {}, gate: null, signal: null, recentEvents: [], pending: { bands: 0, events: 0 } };
-  const mk = lines.filter(l => l.type === 'market').sort((a, b) => (a.day < b.day ? -1 : 1));
-  if (mk.length) { out.firstDay = mk[0].day; out.lastDay = mk[mk.length - 1].day; out.daysLogged = mk.length; }
+  const mk = lines.filter(l => l.type === 'market').sort((a, b) => (a.day < b.day ? -1 : 1)), own = mk.filter(l => !l.closeOnly);
+  if (own.length) { out.firstDay = own[0].day; out.lastDay = own[own.length - 1].day; out.daysLogged = own.length; }
   for (const k of BAND_HORIZONS) {
     const b = sc.filter(s => s.kind === 'bands' && s.horizon === k);
     // `days` = distinct maturity dates. Forecasts made on neighbouring days for correlated coins are
@@ -99,7 +122,7 @@ export function scorecard(lines) {
   if (mk.length >= 2) {
     const g = { days: 0, onDays: 0, eth: { hold: 1, gated: 1 }, btc: { hold: 1, gated: 1 }, switches: 0 };
     for (let j = 0; j + 1 < mk.length; j++) {
-      const a = mk[j], b = mk[j + 1]; if (dayMs(b.day) - dayMs(a.day) !== DAY) continue;      // only consecutive days count
+      const a = mk[j], b = mk[j + 1]; if (a.closeOnly || dayMs(b.day) - dayMs(a.day) !== DAY) continue;      // only consecutive days count
       g.days++; const on = a.gate === 'ON'; if (on) g.onDays++; if (j > 0 && mk[j - 1].gate !== a.gate) g.switches++;
       for (const [key, f] of [['eth', 'eth'], ['btc', 'btc']]) { if (!(a[f] > 0) || !(b[f] > 0)) continue; const r = b[f] / a[f]; g[key].hold *= r; if (on) g[key].gated *= r; }
     }
@@ -111,7 +134,7 @@ export function scorecard(lines) {
   if (sg.length >= 2) {
     const acc = {};
     for (let j = 0; j + 1 < sg.length; j++) {
-      const a = sg[j], b = sg[j + 1]; if (dayMs(b.day) - dayMs(a.day) !== DAY) continue;
+      const a = sg[j], b = sg[j + 1]; if (a.closeOnly || dayMs(b.day) - dayMs(a.day) !== DAY) continue;
       const nb = new Map(b.coins.map(c => [c[0], c]));
       for (const [sym, x, action, close] of a.coins) { const c2 = nb.get(sym); if (!c2 || !(close > 0) || !(c2[3] > 0)) continue;
         const s = (acc[sym] = acc[sym] || { days: 0, hold: 1, signal: 1, changes: 0, last: null }); const r = c2[3] / close;
