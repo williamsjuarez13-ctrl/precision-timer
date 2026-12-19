@@ -1,0 +1,157 @@
+{
+  "purpose": "Evidence frozen for the audit of 19 December 2026. The pt-data branch is mutable; these copies and hashes are not.",
+  "engine": {
+    "repo": "williamsjuarez13-ctrl/precision-timer",
+    "commit": "75d77f9a415da57370901094a57ecfe315bbc462",
+    "version": "14.0.0",
+    "note": "main as merged on 4 Dec 2026; no later commit existed on main when the audit started"
+  },
+  "publicRecords": {
+    "branch": "pt-data",
+    "commit": "375ce069ca7e52affab2486736197613ab336e6c",
+    "scanGeneratedAt": "2026-12-19T19:39:23.765Z",
+    "asOfClose": "2026-12-18",
+    "retrievedAt": "2026-12-19T20:32:28Z",
+    "files": {
+      "board.json": {
+        "bytes": 88054,
+        "sha256": "8458b728f6c5fc53a586443679ab675ca79fbe0a0f55a92831691de615a6d40a"
+      },
+      "ledger.jsonl": {
+        "bytes": 472572,
+        "sha256": "4816fefe76a234c93ff0250bc57db0cc4b4aaf65dae0f49cba496c7cd77a7ad6"
+      },
+      "scorecard.json": {
+        "bytes": 1769,
+        "sha256": "ab06047a0f0fc42a206d5eb6fe1938b6259d0d5c367ff432483d7b937bd53398"
+      },
+      "alerts.json": {
+        "bytes": 49936,
+        "sha256": "0ca7ee69446ce1c7bbf8a62e48ecf3563cd41465c27382ba8026362be060b7a5"
+      },
+      "state.json": {
+        "bytes": 1334,
+        "sha256": "05b15af83bb89bf555722bb32ab627cee67769453b1e14487c565eed08a083cd"
+      },
+      "test/fixtures/btc-daily-2026-12-18.json": {
+        "bars": 460,
+        "from": "2025-09-15",
+        "to": "2026-12-18",
+        "sha256": "0e298dd05c486c16b6cb753718f51f96770a3948e58d6bcc00bbdbcb7952f6e4"
+      },
+      "test/fixtures/eth-daily-2026-12-18.json": {
+        "bars": 460,
+        "from": "2025-09-15",
+        "to": "2026-12-18",
+        "sha256": "6c44011ed3743ed3d53833d7db3a038993caa9d213cfbd7ef4aff362ebb0dc6c"
+      }
+    }
+  },
+  "candles": {
+    "source": "data-api.binance.vision daily klines, every USDT pair listed",
+    "retrievedAt": "2026-12-19T20:36Z",
+    "closedThrough": "2026-12-18",
+    "symbols": 693,
+    "sha256OfSymbolHashes": "1128872aaa01798d39f0c50760159148c81b09359aeea2f6a5d9f9bb6374fe80",
+    "note": "kept with the audit workspace; BTC and ETH are committed as test fixtures"
+  },
+  "observed": {
+    "boardVersion": "14.0.0",
+    "gate": "OFF",
+    "members": 56,
+    "breadth50": 0.161,
+    "signals": {
+      "BTC": {
+        "action": "HOLD HALF",
+        "exposure": 0.5,
+        "since": "2026-12-09"
+      },
+      "ETH": {
+        "action": "HOLD HALF",
+        "exposure": 0.5,
+        "since": "2026-12-09"
+      },
+      "SOL": {
+        "action": "STAY OUT",
+        "exposure": 0,
+        "since": "2026-10-22"
+      },
+      "BNB": {
+        "action": "STAY OUT",
+        "exposure": 0,
+        "since": "2026-10-22"
+      },
+      "XRP": {
+        "action": "STAY OUT",
+        "exposure": 0,
+        "since": "2026-10-22"
+      },
+      "LINK": {
+        "action": "STAY OUT",
+        "exposure": 0,
+        "since": "2026-10-22"
+      },
+      "AVAX": {
+        "action": "STAY OUT",
+        "exposure": 0,
+        "since": "2026-10-22"
+      }
+    },
+    "scorecard": {
+      "gate": {
+        "days": 39,
+        "onDays": 0,
+        "eth": {
+          "hold": -29.01,
+          "gated": 0
+        },
+        "btc": {
+          "hold": -39.31,
+          "gated": 0
+        },
+        "switches": 0
+      },
+      "signal": {
+        "BTC": {
+          "days": 20,
+          "holdPct": -22.96,
+          "signalPct": -4.66,
+          "changes": 1
+        },
+        "ETH": {
+          "days": 20,
+          "holdPct": -7.99,
+          "signalPct": 0.33,
+          "changes": 1
+        }
+      },
+      "rank7": {
+        "n": 33,
+        "topExcess": 1.239,
+        "bottomExcess": 1.146,
+        "spread": 0.093,
+        "universe": -7.102
+      },
+      "bands7": {
+        "n": 495,
+        "days": 33,
+        "in80": 0.721,
+        "in50": 0.493,
+        "below05": 0.158,
+        "above95": 0
+      },
+      "bands30": {
+        "n": 150,
+        "days": 10,
+        "in80": 0.533,
+        "in50": 0.107,
+        "below05": 0.26,
+        "above95": 0
+      }
+    },
+    "alerts": {
+      "count": 39,
+      "withDeliveredField": 0
+    }
+  }
+}
