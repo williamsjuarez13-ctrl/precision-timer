@@ -1,7 +1,7 @@
 # PrecisionTimer model — measured 2026-12-19
 
-Built 2026-12-19 21:40 UTC from daily candles through 2026-12-18 · engine 16.0.0 (5051757e4a08)
-model 25dd822eaaebd30a · rules b20ac81668dfcf48 · inputs cb2aa93573ad1b40 (691 series) · universe 426413a42d693639
+Built 2026-12-19 21:57 UTC from daily candles through 2026-12-18 · engine 16.0.0 (88f721463d5a)
+model 2e52e3e33f9a2fde · rules 99a5c808185937e2 · inputs cb2aa93573ad1b40 (691 series) · universe 426413a42d693639
 
 History 2020-05-31 → 2026-12-18 · 213,576 coin-days · 2369 days · universe = top 100 by 30-day median $ volume, re-selected every day.
 "Since 2024" = from 2024-01-01 on. For the range, touch and plan tables (section 4) that is an out-of-sample test: they were fitted on earlier data only, the kind of table was chosen on a separate stretch, and samples whose outcome window crossed a boundary were dropped.
@@ -156,4 +156,4 @@ By coin (80% band held · closed below the 5% line; touch predicted → realised
 - LINK: 7d 77% · 4.0%, 30d 76% · 6.6%; 30d touch -10% 64→66, -20% 33→42, -30% 16→22, +10% 58→63, +20% 36→34
 - AVAX: 7d 78% · 4.8%, 30d 75% · 9.0%; 30d touch -10% 66→68, -20% 36→45, -30% 18→29, +10% 60→62, +20% 38→38
 
-Plan odds (config plan, 14d): target first predicted 20% vs realised 16%; stop first 43% vs 50%; expectancy predicted +0.027R vs realised -0.124R (before costs). The plan tables were too optimistic out of sample; the calculator says so next to every answer.
+Plan odds (config plan, 14d): target first predicted 20% vs realised 16%; stop first 43% vs 50%; expectancy predicted +0.040R vs realised -0.124R (before costs). The plan tables were too optimistic out of sample; the calculator says so next to every answer.
