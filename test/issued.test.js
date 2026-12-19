@@ -289,3 +289,19 @@ test('migration: the book is adopted AT the newest published close; the closes a
   const none = adoptBook({ lines: [], lastBoard: null, board, coins, btc: B, C, R, meta: { engine: 'test' } });
   assert.equal(none.book.day, '2026-12-17'); assert.equal(none.entry.from, 'nothing published');
 });
+
+test('time limit: a tranche is sold at the close maxDays after its entry — the same count the briefing shows', async () => {
+  const { briefingFor } = await import('../engine/signal.js');
+  // a coin that drifts sideways far under its 200-day average: no stop, no target, only the clock
+  const n = 140, t0 = Date.UTC(2026, 0, 1), S = { sym: 'BTC', n, t: Array.from({ length: n }, (_, j) => t0 + j * DAY), c: Array(n).fill(100), h: Array(n).fill(101), l: Array(n).fill(99), rsi: Array(n).fill(45), e200: Array(n).fill(150) };
+  const C = { ...V13, maxDays: 90 }, cap = { t: S.t[10], entry: 100, stop: 90, why: 'rsi' };
+  const at = held => stepCoin(S, 10 + held, false, cap, C);
+  assert.deepEqual([at(1).x, at(89).x, at(89).exit], [0.5, 0.5, undefined], 'held through day 89');
+  assert.deepEqual([at(90).x, at(90).exit], [0, 'time'], 'sold at the close 90 days after the entry close');
+  // (the engine before the audit sold one close later, at day 91, while the briefing counted down to zero on day 90)
+  const words = held => { const p = []; p[10 + held] = { x: 0.5, mode: 'capitulation', cap }; p[10 + held - 1] = { x: 0.5 }; return briefingFor(S, p, 10 + held, 'OFF', 0, C, R, { above200: false }).next.find(x => /more daily close/.test(x.when)).when; };
+  assert.match(words(88), /^2 more daily closes pass without either \(time limit: day 90 after the entry\)$/); assert.match(words(89), /^1 more daily close pass/);
+  // the replayed path agrees with the single step
+  const path = exposurePath({ ...S, rsi: S.rsi.map((v, j) => (j === 9 ? 25 : j === 10 ? 35 : v)), h: S.h.map((v, j) => (j === 9 ? 99.5 : v)) }, () => false, 2, { ...C, below200: 0.15 });
+  assert.deepEqual([path[10].x, path[99].x, path[100].x, path[100].exit], [0.5, 0.5, 0, 'time']);
+});

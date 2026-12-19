@@ -115,6 +115,19 @@ export default {
     heartbeatHourUTC: 14,           // one summary a day at this hour, so silence always means "broken"
   },
 
+  // ── Paper account (engine/paper.js): what following the issued signals does to money ──────────────
+  // One set of four accounts per coin, opened together with the same money: the issued signal, the gate alone,
+  // buy-and-hold and cash. Orders are filled by the first scan at least `latencySeconds` after the alert for them
+  // was delivered, at the price that scan observes — never at the close the signal was computed from.
+  // HALF = fixed units: half the money buys once and the units are left alone (no rebalancing).
+  paper: {
+    coins: ['BTC', 'ETH'],          // the coins that have the capitulation tranche
+    start: 10000,                   // USD per account
+    feeRate: 0.001,                 // 0.10% of the traded amount, each trade
+    slippage: 0.0005,               // 0.05% against you on the fill price, each trade
+    latencySeconds: 300,            // time to act after being told
+  },
+
   // ── Measurement ────────────────────────────────────────────────────────────────────────────────
   calibration: {
     start: '2018-01-01',            // history used

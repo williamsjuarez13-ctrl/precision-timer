@@ -27,6 +27,7 @@ import { entriesFor, scoreDue, scorecard } from '../engine/ledger.js';
 import { adoptBook, advanceBook, applyIssued, nextFor } from '../engine/issued.js';
 import { emptyOutbox, enqueue, recover, deliver, health, feedOf, markPublished } from '../engine/outbox.js';
 import { sha, versionsOf, versionTag } from './provenance.js';
+import { PAPER_SCHEMA, PAPER_DEFAULTS, openSet, orderSet, fillSet, markSet, summarySet, noticeTime } from '../engine/paper.js';
 export { versionsOf } from './provenance.js';
 import { DETECTORS } from '../engine/detectors.js';
 import { makeClient } from '../engine/data.js';
@@ -278,6 +279,25 @@ export async function runScan({ client, now: nowArg, dataDir, config, model, not
   if (A.heartbeatHourUTC !== undefined && hour >= A.heartbeatHourUTC && state.lastHeartbeatDay !== today) { state.lastHeartbeatDay = today; push(`heartbeat|${today}`, 'heartbeat', 'Daily summary', heartbeatText(board, card, model, state)); }
   state.sent = (state.sent || []).slice(-600); state.lastRunAt = new Date(now).toISOString(); state.lastError = null;
 
+  // 5b. the paper account (engine/paper.js). In time order: the closes issued by this run are marked with what was
+  // held at each of them; then orders from EARLIER runs are filled at the price this run observes, if their alert
+  // has been delivered long enough ago; then this run's own changes become orders — they cannot fill before a later
+  // run, because nobody has been told yet.
+  const PP = { ...PAPER_DEFAULTS, ...(config.paper || {}) }, paper = readJson(F('paper.json'), null) || { schema: PAPER_SCHEMA, coins: {} }; let paperFills = 0;
+  paper.policy = { start: PP.start, feeRate: PP.feeRate, slippage: PP.slippage, latencySeconds: PP.latencySeconds, half: PP.half };
+  for (const sym of (config.paper && config.paper.coins) || []) {
+    if (!book.coins[sym]) continue;
+    const mine = adv.steps.filter(st => st.coins[sym] && st.coins[sym].close > 0); let set = paper.coins[sym];
+    if (!set && mine.length) set = paper.coins[sym] = openSet({ sym, day: mine[0].day, start: PP.start });
+    if (!set) continue;
+    for (const st of mine) markSet(set, { day: st.day, close: st.coins[sym].close }, PP);
+    const price = rows.get(sym)?.price ?? live[sym];
+    paperFills += fillSet(set, { price, at: now, notBefore: o => noticeTime(o, box.records) + PP.latencySeconds * 1000 }, PP).length;
+    for (const st of mine) orderSet(set, { day: st.day, exposure: st.coins[sym].exposure, gateOn: st.gateTo, decisionClose: closeOf(st.day), decidedAt: nowIso, refClose: st.coins[sym].close,
+      alertOf: n => (n === 'signal' && box.records.some(r => r.id === `signal|${st.day}`) ? `signal|${st.day}` : n === 'gate' && box.records.some(r => r.id === `gate|${st.day}`) ? `gate|${st.day}` : null) });
+  }
+  card.paper = Object.fromEntries(Object.entries(paper.coins).map(([sym, set]) => [sym, summarySet(set, PP)])); card.paperPolicy = paper.policy;
+
   // 6. write, then deliver. Order matters:
   //   outbox first — an alert that was decided is on record before the state that would stop it being decided again
   //   (the book, the ledger). A run that dies after this line re-decides the same close and enqueues the same ids:
@@ -289,12 +309,13 @@ export async function runScan({ client, now: nowArg, dataDir, config, model, not
   writeAtomic(F('board.json'), JSON.stringify(board));
   writeAtomic(F('issued.json'), JSON.stringify({ schema: 1, book, decision, corrections: corrections.slice(-50) }));
   writeAtomic(F('scorecard.json'), JSON.stringify({ updatedAt: new Date(now).toISOString(), modelFittedThrough: model.fittedThrough, ...card }));
+  writeAtomic(F('paper.json'), JSON.stringify(paper));
   writeAtomic(F('state.json'), JSON.stringify(state));
   writeAtomic(F('vercel.json'), JSON.stringify({ git: { deploymentEnabled: false } }));     // this branch is data, not a site
-  writeAtomic(F('README.md'), `PrecisionTimer data branch — written by the hourly scan (scripts/scan.js). Do not edit by hand.\n\n- board.json — latest board (its signals and gate are the issued ones; board.replay is what today's rules replayed)\n- issued.json — the issued book: the last close decided, the gate, each coin's target and tranche, and the candidate set and input hash of that decision\n- ledger.jsonl — every frozen forecast and its score (append-only)\n- scorecard.json — the ledger, aggregated\n- outbox.json — every alert decided, with each delivery attempt and its outcome\n- alerts.json — last 200 alerts as the page lists them (state of delivery included)\n- delivery.json — delivery health\n- state.json — scan bookkeeping\n`);
+  writeAtomic(F('README.md'), `PrecisionTimer data branch — written by the hourly scan (scripts/scan.js). Do not edit by hand.\n\n- board.json — latest board (its signals and gate are the issued ones; board.replay is what today's rules replayed)\n- issued.json — the issued book: the last close decided, the gate, each coin's target and tranche, and the candidate set and input hash of that decision\n- ledger.jsonl — every frozen forecast and its score (append-only)\n- scorecard.json — the ledger, aggregated\n- outbox.json — every alert decided, with each delivery attempt and its outcome\n- paper.json — the paper accounts: cash, units, every order and fill (engine/paper.js)\n- alerts.json — last 200 alerts as the page lists them (state of delivery included)\n- delivery.json — delivery health\n- state.json — scan bookkeeping\n`);
   let dh = writeDelivery(dataDir, box, now, channel), delivered = 0;
   if (deliverNow && notify) { const out = await deliverOutbox({ dataDir, notify, now: tick, log }); dh = out.health; delivered = out.results.filter(x => x.outcome === 'accepted').length; }
-  return { asOf: board.asOf, members: board.rows.length, gate: board.market.gate, trend: board.market.trend, newDay, ledgerAdded: append.length - scores.length, scored: scores.length, alerts: alerts.length, delivered, delivery: dh.status, waiting: dh.waiting, failed: failed.length, source: client.source, issued: book.day, issuedLate: lateChanges.length, frozenUniverse: frozen };
+  return { asOf: board.asOf, members: board.rows.length, gate: board.market.gate, trend: board.market.trend, newDay, ledgerAdded: append.length - scores.length, scored: scores.length, alerts: alerts.length, delivered, delivery: dh.status, waiting: dh.waiting, failed: failed.length, source: client.source, issued: book.day, issuedLate: lateChanges.length, frozenUniverse: frozen, paperFills };
 }
 
 // One provider call per message part (engine/outbox.js splits long texts and resumes after the last confirmed part).
