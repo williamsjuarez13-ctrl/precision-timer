@@ -384,7 +384,8 @@ function renderScore() {
       h('div', { class: 'kv' },
         tile(b7.n ? pc(b7.in80) : '—', '7-day 80% ranges that held', per(b7, 7) + ' · target 80%', b7.n ? [b7.in80, 0.8] : null),
         tile(b30.n ? pc(b30.in80) : '—', '30-day 80% ranges that held', per(b30, 30) + ' · target 80%', b30.n ? [b30.in80, 0.8] : null),
-        tile(r7.n ? sg(r7.topExcess, 2) : '—', 'best fifth vs market, per 7 days', r7.n ? `${r7.n} days · backtest ${sg(model.rank.horizons[7].test.quintileExcess[4], 2)}` : 'none matured yet'),
+        // both ends of the rank and the gap between them: a best fifth that beats the market says nothing if the worst fifth does too
+        tile(r7.n ? sg(r7.spread, 2) : '—', 'best fifth minus worst fifth, per 7 days', r7.n ? `best ${sg(r7.topExcess, 2)} · worst ${sg(r7.bottomExcess, 2)} vs the market · ${r7.n} overlapping days = ${Math.floor(r7.n / 7)} separate weeks · backtest gap ${sg(model.rank.horizons[7].test.quintileExcess[4] - model.rank.horizons[7].test.quintileExcess[0], 2)}` : 'none matured yet'),
         card.gate ? tile(sg(card.gate.eth.gated), 'ETH held only while the gate was ON', `buy-and-hold ${sg(card.gate.eth.hold)} · ${card.gate.days} days, ${card.gate.switches} switches`) : null));
     // nominal vs observed: where closes landed against every quantile line — live, and in the test period the tables never saw
     const covRow = (label, b) => (b && b.coverage ? h('tr', {}, h('td', {}, label), ...b.coverage.map(c => h('td', { class: 'mono' }, (c.observed * 100).toFixed(1) + '%')), h('td', { class: 'mono' }, b.width80Pct !== undefined ? b.width80Pct + '%' : b.width ? b.width.meanPct80 + '%' : '—'), h('td', {}, b.samples ? `${b.samples.forecasts.toLocaleString('en-US')} · ${b.samples.days} · ${b.samples.periods}` : '—')) : null);

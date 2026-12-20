@@ -1,0 +1,160 @@
+{
+ "what": "Engine 16 run ONCE against a private copy of the public data branch as it stood, with live market data. Nothing was published; no notifier was configured, so nothing could be sent.",
+ "ranAt": "2026-12-20T05:29:01.853Z",
+ "engineCommit": "5ffbb04 (audit branch)",
+ "publicRecord": {
+  "branch": "pt-data",
+  "commit": "4564f8f",
+  "scanGeneratedAt": "2026-12-20T01:45:27.601Z",
+  "asOfClose": "2026-12-19",
+  "publishedBy": "engine 14.0.0"
+ },
+ "dataSource": "https://data-api.binance.vision",
+ "secondsToRun": 5.4,
+ "result": {
+  "asOf": "2026-12-19",
+  "publishedLedgerBytesIntact": true,
+  "ledgerLinesAdded": 1,
+  "added": [
+   {
+    "type": "migration",
+    "id": "migration|2026-12-19|16.0.0",
+    "day": "2026-12-19",
+    "from": "ledger entries without version fields (engine 14.0.0 or earlier)",
+    "notes": [],
+    "v": "16.0.0|99a5c808|2e52e3e3"
+   }
+  ],
+  "book": {
+   "day": "2026-12-19",
+   "gate": {
+    "on": false,
+    "streak": 0,
+    "known": true
+   },
+   "coins": {
+    "BTC": {
+     "exposure": 0.5,
+     "action": "HOLD HALF",
+     "cap": {
+      "since": "2026-12-09",
+      "entry": 50433.1,
+      "stop": 40832.9,
+      "why": "rsi"
+     }
+    },
+    "ETH": {
+     "exposure": 0.5,
+     "action": "HOLD HALF",
+     "cap": {
+      "since": "2026-12-09",
+      "entry": 1510.15,
+      "stop": 1243.2,
+      "why": "rsi"
+     }
+    },
+    "SOL": {
+     "exposure": 0,
+     "action": "STAY OUT",
+     "cap": null
+    },
+    "BNB": {
+     "exposure": 0,
+     "action": "STAY OUT",
+     "cap": null
+    },
+    "XRP": {
+     "exposure": 0,
+     "action": "STAY OUT",
+     "cap": null
+    },
+    "LINK": {
+     "exposure": 0,
+     "action": "STAY OUT",
+     "cap": null
+    },
+    "AVAX": {
+     "exposure": 0,
+     "action": "STAY OUT",
+     "cap": null
+    }
+   }
+  },
+  "decision": {
+   "day": "2026-12-19",
+   "candidates": 176,
+   "universe": 58,
+   "universeHash": "617afc9e2852708c",
+   "inputHash": "5860784498560f2de5997c98897a2459738baf1df51c123e0f0b96560e74a870",
+   "depth": {
+    "BTC": 999,
+    "ETH": 999
+   },
+   "basis": "candles",
+   "missing": 0
+  },
+  "market": {
+   "members": 58,
+   "breadth50": 0.172,
+   "trend": 0,
+   "gate": "OFF",
+   "decisive": true,
+   "known": {
+    "btcAbove200": true,
+    "btc30dUp": true,
+    "breadthOk": true
+   }
+  },
+  "issued": {
+   "source": "issued",
+   "divergence": []
+  },
+  "alertsDecided": 0,
+  "delivery": "no-channel",
+  "liveScorecard": {
+   "bands7": {
+    "n": 510,
+    "in80": 0.727,
+    "samples": {
+     "forecasts": 510,
+     "days": 34,
+     "coins": 15,
+     "periods": 4
+    },
+    "ci95": [
+     0.531,
+     0.945
+    ],
+    "insufficient": true
+   },
+   "bands30": {
+    "n": 165,
+    "in80": 0.564,
+    "samples": {
+     "forecasts": 165,
+     "days": 11,
+     "coins": 15,
+     "periods": 0
+    },
+    "insufficient": true
+   },
+   "versions": [
+    "unknown"
+   ],
+   "signalReplayArithmetic": {
+    "BTC": {
+     "days": 21,
+     "holdPct": -20.71,
+     "signalPct": -3.27,
+     "changes": 1
+    },
+    "ETH": {
+     "days": 21,
+     "holdPct": -5.06,
+     "signalPct": 1.93,
+     "changes": 1
+    }
+   }
+  }
+ }
+}
