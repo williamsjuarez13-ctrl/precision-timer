@@ -1,0 +1,1 @@
+{"schema":1,"coins":{},"policy":{"start":10000,"feeRate":0.001,"slippage":0.0005,"latencySeconds":300,"half":"fixed-units"}}
