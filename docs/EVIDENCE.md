@@ -370,3 +370,36 @@ that distance and volatility, not a forecast of this week. And it is a page, not
 open, reads the chain once a minute, and tells nobody anything when it is closed.
 
 Not built: a wallet connection or anything that signs; other markets or chains; an alert.
+
+## 12. The audit of 19 December 2026 (engine 16)
+
+No rule that decides what to hold was changed. What changed is whether the engine can be trusted to say what it said,
+to say it on time, and to describe its own record. The full report, with every test and its result, is
+`docs/audit/2026-12-19/AUDIT.md`; the frozen public record it was run against is beside it.
+
+| What was wrong | What it did | What replaced it |
+|---|---|---|
+| "Yesterday" was replayed under today's rules | The ledger says ETH 0% STAY OUT at the 3 Dec close and 0% **SELL** at the 4 Dec close: v14, deployed in between, re-dated a flush-day buy onto 3 Dec, so 4 Dec was worded against a purchase nobody had been told about. A SELL alert went out. | The issued book (`engine/issued.js`): the published target and tranche of each coin, carried forward one close at a time through the same transition the backtest uses. A replay is shown beside it and never overrides it. |
+| The candidate set was today's 24-hour volume ranking | The same 18 Dec close was built from 55 coins (breadth 14.5%) at 15:45 UTC and from 56 (16.1%) at 19:39 UTC. | The candidate set, universe hash and input-candle hash of a close are recorded when it is first decided; a rescan uses the same set; later candle changes are logged as corrections and the decision stands. |
+| A fact that could not be measured counted as false | Missing coins lowered breadth silently; three ON readings with a hole between them satisfied "three closes in a row". | Unknown is unknown: the gate holds, and the run of ON closes starts again (`engine/regime.js`, `stepGate`). |
+| Alerts were marked sent before they were sent | A failed delivery was never retried, and no record shows whether any of the 39 published alerts arrived. The 9 Dec BUY was recorded 6 h 42 min after its close. | The outbox (`engine/outbox.js`): on record before sending, every attempt recorded before and after, bounded retries, "possible duplicate" on unknown outcomes, a visible health figure; close, decision, publication and delivery times kept apart. |
+| Training outcomes ran into the test period; the kind of table was chosen on the test | "Before the split" statistics changed when only post-split prices were changed. Bucketed tables were shipped because they scored better on the test (9.95 vs 10.09); on a separate validation year pooled is better (8.27 vs 8.42). | Purged train / validation / test; thresholds from the fitting side only; the test chooses nothing. Tables: pooled. |
+| The signal's "result" was arithmetic | Every change priced at the close it was computed from, no costs, 50% restored free each day. | The paper account (`engine/paper.js`): fills after delivery at an observed price, fee and slippage, HALF = fixed units, cash and units to the cent; signal, gate alone, hold and cash over one window. |
+| Plan odds mixed log and price terms, and hid their own record | Open plans were valued at mean log return ÷ stop distance in σ; an entry away from the price was treated as filled; out of sample the tables said 20% target-first and 16% happened. | Arithmetic payoffs that add up term by term with costs; the chance the entry fills shown apart from what follows; the out-of-sample record printed with every answer. |
+| The 200-day EMA depended on how many candles arrived | From 500 candles (the proxy's cap) it was 0.14% (BTC) and 0.31% (ETH) off the 1,000-candle value on 18 Dec, and yes/no facts about it differed on 6 and 11 of the last 219 closes. | Below 800 candles those facts are unknown (`minBars200`); the proxy serves 1,000. |
+| The time limit ran one close longer than shown | A tranche was sold at the 91st close while the briefing counted down to zero on the 90th. | Sold at the close 90 days after entry. No published signal was affected (no tranche has reached the limit live). |
+
+What the repaired measurements say, on data through 18 Dec 2026:
+
+- Ranges, on the test period the tables never saw (2024 on, 97,914 forecasts = 150 separate 7-day periods, 35 separate
+  30-day ones): the 80% band held 79.3% at 7 days (95% interval 76.7–81.9) and 79.7% at 30 (75.0–84.5). The downside runs
+  thin: 6.5% of 30-day closes under the 5% line (3.7–9.7), and 12.4% for ETH alone.
+- Touch tables understate 30-day drops out of sample: where they said 8%, it happened 16%; 15% → 22%; 27% → 33%.
+- Plan odds were optimistic: predicted +0.04R, realised −0.12R before costs.
+- Live ranges (the published record): 72.1% at 7 days on 495 forecasts — which are 4 separate periods; the interval is
+  51–94%. **Insufficient evidence.**
+- The published signals of 28 Nov – 18 Dec as a paper account: BTC −3.24% and ETH +0.87%, against −22.90% and −7.85% for
+  holding and 0% for the gate alone or cash. One trade per coin, 21 closes. **Insufficient evidence.**
+
+Nothing was added to the rules. Two candidates are registered, untested, in `docs/research/PROTOCOL.md`.
+

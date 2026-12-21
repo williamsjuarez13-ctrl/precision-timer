@@ -53,7 +53,9 @@ export function makeClient(dataCfg) {
       try { rows = await api(`/api/v3/klines?symbol=${sym}USDT&interval=1d&limit=${Math.min(1000, limit)}`); }
       catch (e) {
         if (!dataCfg.proxy || e.status === 400) throw e;
-        rows = await getJson(`${dataCfg.proxy}?symbol=${sym}USDT&interval=1d&limit=${Math.min(500, limit)}`);   // proxy caps at 500
+        // the proxy serves up to 1,000 candles (it capped at 500 until the audit of 19 Dec 2026; a deployment still on the old
+        // cap returns 500, and the engine then treats 200-day-EMA facts for that coin as unknown — series.js, pt.config.js minBars200)
+        rows = await getJson(`${dataCfg.proxy}?symbol=${sym}USDT&interval=1d&limit=${Math.min(1000, limit)}`);
         viaProxy++;
       }
       if (!Array.isArray(rows) || !rows.length) throw new Error('empty kline response for ' + sym);

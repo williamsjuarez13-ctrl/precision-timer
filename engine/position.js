@@ -80,25 +80,125 @@ export function liquidation(legs, debt, sym, L, maxRepay = debt) {
     debtAfter: debt - repaid, hfAfter: healthFactor(after, debt - repaid) };
 }
 
-// Everything the page shows for one position (pos = { legs, debt, liq, maxRepay }), as plain numbers:
-//   lines    the liquidation line if every market coin falls together, then if each falls alone
-//   atLine   what one liquidation takes at the first line, per collateral a liquidator could pick (costliest first)
-//   targets  for each health factor in `targets` above today's: the money to repay, or the main coin to sell,
-//            and where the line would be afterwards
+/* ───────── both sides of the balance sheet ─────────
+   A loan taken in a market coin (borrowed ETH) is repriced with that coin exactly as collateral in it is; only a
+   loan in a listed stablecoin is a fixed number of dollars. debts: [{ sym, volatile, value, price }]. */
+export const debtsOf = pos => (Array.isArray(pos.debts) && pos.debts.length
+  ? pos.debts.map(d => ({ token: d.token ?? d.sym ?? null, sym: d.sym ?? d.token ?? null, kind: d.kind, volatile: !!d.volatile, value: d.value ?? d.amount * d.price, price: d.price ?? null, oracleAt: d.oracleAt ?? null }))
+  : (pos.debt > 0 ? [{ token: null, sym: null, kind: undefined, volatile: false, value: pos.debt, price: null, oracleAt: null }] : []));
+
+// Health factor with the market coins in `factors` repriced on BOTH sides ({ ETH: 0.8 } = ETH 20% lower).
+export function stressedHf(legs, debts, factors = {}) {
+  const f = x => (x.volatile && Object.prototype.hasOwnProperty.call(factors, x.sym) ? factors[x.sym] : 1);
+  const w = sum(legs, l => valueOf(l) * l.cf * f(l)), d = sum(debts, x => x.value * f(x));
+  return d > 0 ? w / d : Infinity;
+}
+
+// DETERMINISTIC BOUNDARY — arithmetic, not a probability. The one multiplier k applied to every coin in `moving`
+// (everything else unchanged, quantities unchanged, no interest) at which the health factor is exactly 1:
+//   HF(k) = (A_m·k + A_r) / (D_m·k + D_r)   →   k = (D_r − A_r) / (A_m − D_m)
+// A = collateral value that counts, D = debt, _m in the moving coins, _r the rest.
+//   dir 'down'  the line is below today's prices (drop = 1 − k)          — the usual long position
+//   dir 'up'    the line is ABOVE (rise = k − 1): more is owed in those coins than counts as collateral in them
+//   dir 'now'   already at or under 1
+//   null        no price of those coins reaches it (they cancel out, or the rest covers the debt with them at zero)
+export function boundary(legs, debts, moving) {
+  const inM = x => !!x.volatile && moving.includes(x.sym);
+  const Am = sum(legs.filter(inM), l => valueOf(l) * l.cf), Ar = sum(legs.filter(l => !inM(l)), l => valueOf(l) * l.cf);
+  const Dm = sum(debts.filter(inM), d => d.value), Dr = sum(debts.filter(d => !inM(d)), d => d.value), D = Dm + Dr;
+  if (!(D > 0) || !(Am > 0 || Dm > 0)) return null;
+  const who = moving.filter(c => legs.some(l => inM(l) && l.sym === c && valueOf(l) > 0) || debts.some(d => inM(d) && d.sym === c && d.value > 0));
+  const priceOf = c => { const l = legs.find(x => x.sym === c && x.price > 0); if (l) return l.price; const d = debts.find(x => x.sym === c && x.price > 0); return d ? d.price : null; };
+  const at = k => ({ moving: who, k, dir: k < 1 ? 'down' : k > 1 ? 'up' : 'now', drop: k <= 1 ? 1 - k : null, rise: k > 1 ? k - 1 : null,
+    prices: Object.fromEntries(who.map(c => [c, priceOf(c)]).filter(([, p]) => p !== null).map(([c, p]) => [c, p * k])) });
+  if (Am + Ar <= D) return at(1);
+  const net = Am - Dm; if (Math.abs(net) < 1e-12) return null;
+  const k = (Dr - Ar) / net;
+  if (net > 0) return k > 0 ? at(k) : null;
+  return at(k);
+}
+// Debts after `amount` dollars are repaid, largest loan first.
+export function payDown(debts, amount) {
+  let left = Math.max(0, amount); const order = debts.map((d, i) => i).sort((a, b) => debts[b].value - debts[a].value), out = debts.map(d => ({ ...d }));
+  for (const i of order) { const x = Math.min(left, out[i].value); out[i].value -= x; left -= x; if (left <= 0) break; }
+  return out;
+}
+
+// Everything the page shows for one position (pos = { legs, debts | debt, liq, maxRepay }), as plain numbers:
+//   lines      deterministic boundaries: every market coin moving together, then each alone (both sides repriced)
+//   atLine     what one liquidation takes at the first boundary, per collateral a liquidator could pick (costliest first)
+//   targets    for each health factor in `targets` above today's, two DIFFERENT operations and where each leaves
+//              the boundary: `repay` with outside money (line), and `sell` the main collateral and repay (sell.line)
+//   conditions the collateral settings this wallet is held to against the market's latest (legs[].latest): a borrow
+//              or a withdrawal moves the wallet to the latest ones, so `sell` is worked out under them
+//              (sell.basis 'latest'); when they could not be read it is hypothetical arithmetic ('stored-unverified')
+//   gaps       what the scenarios do NOT cover; complete = none. "No boundary within reach" on an incomplete
+//              assessment is not a statement of safety.
 export function report(pos, { targets = [] } = {}) {
-  const { legs, debt, liq } = pos, S = summary(legs, debt);
-  const coins = [...new Set(legs.filter(l => l.volatile && valueOf(l) > 0).map(l => l.sym))];
-  const wOf = c => weighted(legs.filter(l => l.sym === c));
-  coins.sort((a, b) => wOf(b) - wOf(a));
-  const main = coins[0] || null, lineOf = (lg, d, who) => liquidationLine(lg, d, who) || { moving: who, drop: null, prices: {} };
-  const lines = !(debt > 0) || !coins.length ? [] : [...(coins.length > 1 ? [lineOf(legs, debt, coins)] : []), ...coins.map(c => lineOf(legs, debt, [c]))];
-  const first = lines[0] && lines[0].drop !== null ? lines[0] : null;
-  const there = first ? shifted(legs, first.moving, first.drop) : null;
-  const atLine = there && liq ? legs.filter(l => valueOf(l) > 0).map(l => liquidation(there, debt, l.sym, liq, pos.maxRepay ?? debt)).filter(Boolean).sort((a, b) => b.penalty - a.penalty) : [];
+  const { legs, liq } = pos, debts = debtsOf(pos), debt = pos.debt ?? sum(debts, d => d.value), S = summary(legs, debt);
+  const cOnly = [...new Set(legs.filter(l => l.volatile && valueOf(l) > 0).map(l => l.sym))];
+  const wOf = c => weighted(legs.filter(l => l.sym === c)), dOf = c => sum(debts.filter(d => d.volatile && d.sym === c), d => d.value);
+  cOnly.sort((a, b) => wOf(b) - wOf(a));
+  const coins = [...cOnly, ...[...new Set(debts.filter(d => d.volatile && d.value > 0).map(d => d.sym))].filter(c => !cOnly.includes(c)).sort((a, b) => dOf(b) - dOf(a))];
+  const main = cOnly[0] || null, lineOf = (lg, ds, who) => boundary(lg, ds, who) || { moving: who, k: null, dir: null, drop: null, rise: null, prices: {} };
+  const lines = !(debt > 0) || !coins.length ? [] : [...(coins.length > 1 ? [lineOf(legs, debts, coins)] : []), ...coins.map(c => lineOf(legs, debts, [c]))];
+  const first = lines[0] && lines[0].k !== null ? lines[0] : null;
+  const scale = (x, k, who) => (x.volatile && who.includes(x.sym) ? k : 1);
+  const there = first ? legs.map(l => ({ ...l, price: l.price * scale(l, first.k, first.moving) })) : null;
+  const debtsThere = first ? debts.map(d => ({ ...d, value: d.value * scale(d, first.k, first.moving) })) : null, debtThere = first ? sum(debtsThere, d => d.value) : null;
+  const atLine = there && liq ? legs.filter(l => valueOf(l) > 0).map(l => liquidation(there, debtThere, l.sym, liq, debtsThere.reduce((m, d) => Math.max(m, d.value), 0) || debtThere)).filter(Boolean).sort((a, b) => b.penalty - a.penalty) : [];
+
+  // stored against latest collateral settings
+  const known = legs.length > 0 && legs.every(l => l.latest && l.latest.cf >= 0);
+  const latestLegs = known ? legs.map(l => ({ ...l, cf: l.latest.cf, maxBonus: l.latest.maxBonus ?? l.maxBonus })) : null;
+  const changed = known ? legs.filter(l => Math.abs(l.latest.cf - l.cf) > 1e-9 || Math.abs((l.latest.maxBonus ?? l.maxBonus) - l.maxBonus) > 1e-9)
+    .map(l => ({ sym: l.sym, token: l.token ?? l.sym, stored: { key: l.key ?? null, cf: l.cf, maxBonus: l.maxBonus }, latest: { ...l.latest } })) : [];
+  const conditions = { known, changed, hfLatest: known && debt > 0 ? weighted(latestLegs) / debt : null };
+
   const rows = !(debt > 0) ? [] : targets.filter(t => t > S.hf).map(t => {
-    const repay = repayFor(legs, debt, t), sell = main ? sellFor(legs, debt, t, main) : null;
-    return { hf: t, repay, line: coins.length ? lineOf(legs, debt - repay, coins) : null,
-      sell: sell && { sym: sell.sym, value: sell.value, amount: sell.amount, line: lineOf(sell.legs, sell.debt, coins) } };
+    const repay = repayFor(legs, debt, t), basisLegs = latestLegs || legs, sell = main ? sellFor(basisLegs, debt, t, main) : null;
+    return { hf: t, repay, line: coins.length ? lineOf(legs, payDown(debts, repay), coins) : null,
+      sell: sell && { sym: sell.sym, value: sell.value, amount: sell.amount, basis: known ? 'latest' : 'stored-unverified', line: lineOf(sell.legs, payDown(debts, sell.value), coins) } };
   });
-  return { ...S, coins, main, lines, atLine, targets: rows };
+
+  // what the scenarios do not cover
+  const gaps = [], big = v => v >= 1;
+  const uns = [...legs.filter(l => l.kind === 'unsupported' && big(valueOf(l))).map(l => ({ side: 'collateral', token: l.token ?? l.sym, value: valueOf(l) })),
+    ...debts.filter(d => d.kind === 'unsupported' && big(d.value)).map(d => ({ side: 'debt', token: d.token ?? d.sym, value: d.value }))];
+  if (uns.length) gaps.push({ code: 'unsupported-asset', assets: uns, text: `${uns.map(u => `${u.token} (${u.side})`).join(', ')} is neither a market coin on the board nor a listed stablecoin, so no scenario reprices it` });
+  if (debt > 0 && !coins.length) gaps.push({ code: 'no-market-coin', text: 'nothing in this position is priced off a coin on the board, so no price boundary can be drawn — that is not the same as no risk' });
+  const stableW = sum(legs.filter(l => l.kind === 'stable' || (l.kind === undefined && l.volatile === false)), l => valueOf(l) * l.cf);
+  if (debt > 0 && stableW > 0 && S.weighted - stableW < debt && legs.some(l => l.kind === 'stable')) gaps.push({ code: 'stable-collateral', text: 'the debt is only covered if the stablecoin collateral holds its peg, which no scenario here tests' });
+  return { ...S, debts, coins, main, lines, atLine, targets: rows, conditions, gaps, complete: gaps.length === 0 };
+}
+
+// MAY ANYTHING BE SAID ABOUT SAFETY FROM THIS SNAPSHOT? Fail closed: every reason returned blocks the reassuring
+// state, and a `stale` one means the numbers are not current at all (they may be shown only as "as of …").
+// It runs before every conclusion — "no debt" included: a debt-free snapshot that can no longer be refreshed
+// proves nothing about now.
+//   pos      readPosition() result;  R = report(pos)
+//   now      ms;  maxReadAgeS: oldest acceptable last successful read;  maxBlockAgeS: oldest acceptable newest block
+//            at the moment it was read;  maxOracleAgeS: oldest acceptable feed update (per-feed heartbeats differ —
+//            the default allows the longest standard one);  oracleTol: largest acceptable gap between the market's
+//            oracle price and an independent price in `prices` ({ ETH: 1550 });  chainId: the market's chain.
+// A market coin's oracle price counts as checked if its feed timestamp is recent OR it agrees with `prices`;
+// with neither, it is unverified and the assessment is incomplete.
+export function assess(pos, R, { now = Date.now(), maxReadAgeS = 180, maxBlockAgeS = 120, maxOracleAgeS = 93600, oracleTol = 0.025, chainId = null, prices = {} } = {}) {
+  if (!pos) return { ok: false, stale: true, why: [{ code: 'no-read', stale: true, text: 'no successful read of the chain yet' }] };
+  const why = [], secs = s => (s < 120 ? Math.round(s) + ' s' : s < 7200 ? Math.round(s / 60) + ' min' : (s / 3600).toFixed(1) + ' h');
+  if (chainId !== null && chainId !== undefined && pos.chainId !== undefined && Number(pos.chainId) !== Number(chainId)) why.push({ code: 'wrong-chain', stale: true, text: `read from chain ${pos.chainId}, the market is on ${chainId}` });
+  if (!(pos.blockTime > 0)) why.push({ code: 'no-block-time', stale: true, text: 'the block this was read at carries no timestamp' });
+  else if (pos.at / 1000 - pos.blockTime > maxBlockAgeS) why.push({ code: 'stale-block', stale: true, text: `the endpoint's newest block was already ${secs(pos.at / 1000 - pos.blockTime)} old when it was read (limit ${secs(maxBlockAgeS)})` });
+  if (now - pos.at > maxReadAgeS * 1000) why.push({ code: 'stale-read', stale: true, text: `the last successful read was ${secs((now - pos.at) / 1000)} ago (limit ${secs(maxReadAgeS)})` });
+  if (pos.check && !(pos.check.diff < 0.002)) why.push({ code: 'hf-mismatch', text: 'collateral and debt read from the chain do not add up to the market\'s own health factor' });
+  const seen = new Set();
+  for (const x of [...(pos.legs || []), ...debtsOf(pos)]) {
+    if (!x.volatile || seen.has(x.sym) || !((x.value ?? valueOf(x)) > 0)) continue; seen.add(x.sym);
+    const ref = prices[x.sym], dev = ref > 0 && x.price > 0 ? Math.abs(x.price / ref - 1) : null, age = x.oracleAt > 0 && pos.blockTime > 0 ? pos.blockTime - x.oracleAt : null;
+    if (dev !== null && dev > oracleTol) why.push({ code: 'oracle-deviation', sym: x.sym, text: `${x.sym}: the market's oracle price is ${(dev * 100).toFixed(1)}% away from the exchange price (limit ${(oracleTol * 100).toFixed(1)}%)` });
+    else if (age !== null && age > maxOracleAgeS) why.push({ code: 'stale-oracle', sym: x.sym, text: `${x.sym}: the price feed last updated ${secs(age)} before this block (limit ${secs(maxOracleAgeS)})` });
+    else if (dev === null && age === null) why.push({ code: 'oracle-unverified', sym: x.sym, text: `${x.sym}: no feed timestamp and no exchange price to check the oracle price against` });
+  }
+  for (const g of (R && R.gaps) || []) why.push(g);
+  return { ok: why.length === 0, stale: why.some(w => w.stale), why };
 }

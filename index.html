@@ -78,12 +78,13 @@ footer{color:var(--txt3);font-size:12px;margin-top:22px}
     <div class="logo">Precision<span>Timer</span><small id="ver">v13 · measured</small></div>
     <span class="sp"></span>
     <span class="chip" id="age"><span class="dot"></span><span>loading…</span></span>
+    <span class="chip" id="deliv" title="Whether alerts are reaching you (delivery.json, written by the scan)"><span class="dot"></span><span>alerts…</span></span>
     <a class="chip" href="classic.html">Classic dashboard</a>
   </header>
   <div id="banners"></div>
   <div id="guardBanner"></div>
   <section class="card" id="briefing"><h2>Daily briefing</h2><p class="note">Loading…</p></section>
-  <section class="card" id="guard" hidden><h2>Position guard</h2></section>
+  <div id="guards"></div>
   <div class="grid g2">
     <section class="card" id="market"><h2>Market</h2><p class="note">Loading…</p></section>
     <section class="card" id="mine"><h2>Your coins</h2><p class="note">Loading…</p></section>
@@ -105,7 +106,8 @@ import config from './pt.config.js';
 import model from './model/model.js';
 import { bands, touchProb, planOdds, isExtrapolated, HORIZONS } from './engine/forecast.js';
 import { readPosition, isAddress } from './engine/aave4.js';
-import { report as positionReport } from './engine/position.js';
+import { report as positionReport, assess } from './engine/position.js';
+import { applyIssued } from './engine/issued.js';
 
 const $ = id => document.getElementById(id);
 const h = (tag, attrs = {}, ...kids) => { const e = document.createElement(tag); for (const [k, v] of Object.entries(attrs)) { if (v === null || v === undefined || v === false) continue; if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v); else if (k === 'html') e.innerHTML = v; else e.setAttribute(k, v); } for (const c of kids.flat()) if (c !== null && c !== undefined && c !== false) e.append(c.nodeType ? c : document.createTextNode(String(c))); return e; };
@@ -120,7 +122,7 @@ function showTip(ev, title, rows) { tip.replaceChildren(h('b', {}, title), ...ro
 const hideTip = () => { tip.hidden = true; };
 const hover = (el, title, rows) => { el.addEventListener('pointermove', e => showTip(e, typeof title === 'function' ? title() : title, typeof rows === 'function' ? rows() : rows)); el.addEventListener('pointerleave', hideTip); return el; };
 
-let board = null, card = null, alerts = null, scanState = null, scanBoard = null, source = '', selected = null, filter = 'all';
+let board = null, card = null, alerts = null, delivery = null, scanState = null, scanBoard = null, source = '', selected = null, filter = 'all';
 const all = () => [...board.rows, ...(board.extra || [])];
 const rowOf = sym => all().find(r => r.sym === sym);
 
@@ -148,7 +150,13 @@ async function load() {
   source = board === live ? (scan ? `prices on demand · scan ran ${ago(scan.generatedAt)}` : 'computed on demand') : 'scan';
   try { card = await getJson(`${base}/scorecard.json${bust}`); } catch { card = null; }
   try { alerts = await getJson(`${base}/alerts.json${bust}`); } catch { alerts = null; }
+  try { delivery = await getJson(`${base}/delivery.json${bust}`); } catch { delivery = null; }
   try { scanState = await getJson(`${base}/state.json${bust}`); } catch { scanState = null; }
+  // What was ISSUED is the record (engine/issued.js). The scan's board and the on-demand endpoint both carry it; a
+  // board that does not (an older endpoint, a local folder) gets the published book laid over it here when the book
+  // covers the same close — and is otherwise labelled a replay, below.
+  if (board && board.issued === undefined) { let file = null; try { file = await getJson(`${base}/issued.json${bust}`); } catch { file = null; }
+    if (file && file.book && file.book.day === board.asOf) applyIssued(board, file.book); else board.issued = file && file.book ? { day: file.book.day, source: 'behind' } : null; }
   if (!board) { $('banners').replaceChildren(h('div', { class: 'alert critical' }, h('span', {}, '✕'), h('span', {}, h('b', {}, 'No data. '), `Neither the scan output nor the on-demand endpoint answered (${errs.join('; ')}). Check GitHub → Actions → "PrecisionTimer scan", and that /api/board is deployed.`))); $('age').lastChild.textContent = 'no data'; $('age').className = 'chip st-critical'; return; }
   selected = selected || (board.holdings[0] && rowOf(board.holdings[0]) ? board.holdings[0] : 'ETH');
   render();
@@ -171,6 +179,23 @@ function renderHead() {
   const unlogged = loggedDay && loggedDay < board.asOf && closeAgeH > 8;
   if (!scanBoard || scanAgeH > 26 || unlogged) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, !scanBoard ? 'The scan has not run yet. ' : `The scan is behind (last run ${ago(scanBoard.generatedAt)}${loggedDay ? ', last close logged ' + loggedDay : ''}). `), 'The board itself is current (computed on demand), but closes are not being logged, scored or alerted until it runs. Check GitHub → Actions → "PrecisionTimer scan".')));
   if (scanState && scanState.lastError) B.push(h('div', { class: 'alert critical' }, h('span', {}, '✕'), h('span', {}, h('b', {}, 'The last scan failed. '), `${scanState.lastError.at.slice(0, 16).replace('T', ' ')} UTC — ${scanState.lastError.message}. Nothing is being logged or alerted until it is fixed (GitHub → Actions → "PrecisionTimer scan").`)));
+  // delivery health: are alerts reaching anyone? (engine/outbox.js → health; null = written by a scan from before the outbox)
+  const D = delivery, dAgeH = D ? (Date.now() - Date.parse(D.checkedAt)) / 3600e3 : null;
+  const dSt = !D ? ['warning', 'Alerts: delivery not recorded'] : dAgeH > 3 ? ['warning', `Alerts: state unknown (last checked ${ago(D.checkedAt)})`]
+    : D.status === 'no-channel' ? ['warning', 'Alerts: this page only — no channel set up'] : D.status === 'failing' ? ['critical', `Alerts NOT reaching you${D.waiting ? ` (${D.waiting} waiting)` : ''}`]
+    : D.status === 'degraded' ? ['warning', D.waiting ? `Alerts: ${D.waiting} waiting to be sent` : 'Alerts: delivered after a retry'] : ['good', `Alerts delivered${D.lastDeliveredAt ? ' · last ' + ago(D.lastDeliveredAt) : ''}`];
+  $('deliv').className = 'chip st-' + dSt[0]; $('deliv').lastChild.textContent = dSt[1];
+  if (D && D.status === 'failing') B.push(h('div', { class: 'alert critical' }, h('span', {}, '✕'), h('span', {}, h('b', {}, 'Alerts are not being delivered. '), `${D.failed7d ? D.failed7d + ' alert(s) failed in the last 7 days. ' : ''}${D.waiting ? D.waiting + ' waiting, the oldest for ' + (D.oldestWaitingSeconds / 3600).toFixed(1) + ' h. ' : ''}${D.lastError ? `Last error (${String(D.lastError.at).slice(0, 16).replace('T', ' ')} UTC): ${D.lastError.detail || D.lastError.outcome}. ` : ''}Do not count on being told about a change: read it here.`)));
+  // issued record vs replay: say which one the signals below are
+  const I = board.issued, utc = t => (t ? String(t).slice(0, 16).replace('T', ' ') + ' UTC' : '—');
+  if (!I) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Replay, not an issued signal. '), `No issued record could be read for the close of ${board.asOf}. The signals below are what today's rules give when the past is replayed; they have not been published or logged, and the words BUY / SELL compare with that replay, not with anything you were told.`)));
+  else if (I.source === 'provisional') B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, `Provisional for the close of ${board.asOf}. `), `The scan has not issued this close yet. What is shown is that close applied to the record issued through ${I.lastIssued}, the way the scan will apply it; it becomes a signal when it is logged.`)));
+  else if (I.source === 'behind') B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, `The issued record ends at the close of ${I.day}. `), `The signals below for ${board.asOf} are a replay under today's rules, not an issued signal.`)));
+  if (I && I.meta && I.meta.late) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Issued late. '), `No scan issued the ${I.day} close when it happened; it was issued at ${utc(I.meta.issuedAt)} from the candles available then.`)));
+  if (I && I.divergence && I.divergence.length) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Replay and record differ. '), I.divergence.map(d => d.text).join('; ') + '. The issued record stands; the replay is shown for comparison only.')));
+  if (I && I.corrections) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Data corrected after the decision. '), `The exchange changed candles behind the ${I.day} decision after it was issued (${I.corrections} correction${I.corrections > 1 ? 's' : ''} logged). The decision stands as issued.`)));
+  if (board.market.decisive === false) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Market state incomplete. '), `${board.market.missing ? board.market.missing + ' coin(s) could not be loaded' : 'Not every trend fact could be measured'} at the ${board.asOf} close, and the missing part could change the reading. The gate is held where it was — an unknown reading is not treated as OFF — and it does not count toward the closes needed to turn ON.`)));
+  if (board.market.known && board.market.known.btcAbove200 === false && board.market.decisive !== false) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'BTC\'s 200-day fact is unknown at this close. '), 'Too few daily candles of BTC reached the scan for a 200-day EMA that can be trusted. The other two trend facts settle the reading on their own this time, so the gate is not affected.')));
   if (board.configDrift) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Settings changed since the model was measured. '), 'The statistics shown describe the previous rules. Run the "PrecisionTimer calibrate" workflow.')));
   if ((Date.now() - Date.parse(model.fittedThrough)) / 864e5 > 60) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Model is ' + Math.round((Date.now() - Date.parse(model.fittedThrough)) / 864e5) + ' days old. '), 'Re-measure with the "PrecisionTimer calibrate" workflow.')));
   if (board.noData && board.noData.length) B.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'No candles for: '), board.noData.join(', ') + ' — check the tickers in pt.config.js.')));
@@ -251,7 +276,7 @@ function renderMine() {
       h('div', { style: 'margin-top:6px' }, h('button', { onclick: () => { selected = sym; renderDetail(); $('detail').scrollIntoView({ behavior: 'smooth' }); } }, 'Levels & plan →'))); }).filter(Boolean);
   const V = model.forecast.validation[model.forecast.validation.chosen];
   $('mine').replaceChildren(h('h2', {}, 'Your coins'), cards.length ? h('div', { class: 'grid' }, cards) : h('p', { class: 'note' }, 'Add tickers to holdings in pt.config.js.'),
-    h('p', { class: 'note', style: 'margin-top:10px' }, `Ranges are where the close has landed historically for a coin this volatile — not a direction call. Checked on data from ${model.split} on: the 80% range held ${pc(V.bands[7].in80)} of the time at 7 days and ${pc(V.bands[30].in80)} at 30.`));
+    h('p', { class: 'note', style: 'margin-top:10px' }, `Ranges are where the close has landed historically for a coin this volatile — not a direction call. Checked on data from ${model.split} on that the tables had not seen: the 80% range held ${pc(V.bands[7].in80)} of the time at 7 days${V.bands[7].ci95 ? ` (95% interval ${pc(V.bands[7].ci95.in80[0])}–${pc(V.bands[7].ci95.in80[1])})` : ''} and ${pc(V.bands[30].in80)} at 30${V.bands[30].ci95 ? ` (${pc(V.bands[30].ci95.in80[0])}–${pc(V.bands[30].ci95.in80[1])})` : ''}. On the downside it has run a little thin: closes under the 5% line happened ${(V.bands[30].below05 * 100).toFixed(1)}% of the time at 30 days.`));
 }
 
 /* ───────── coin detail: levels + plan ───────── */
@@ -267,15 +292,32 @@ function renderDetail() {
   lvIn.addEventListener('input', calcLevel);
   const P = config.plan, eIn = h('input', { type: 'number', step: 'any', value: +r.price.toPrecision(6) }), sIn = h('input', { type: 'number', step: 'any', value: +(r.price - P.stopAtr * r.atr).toPrecision(5) }), tIn = h('input', { type: 'number', step: 'any', value: +(r.price + P.targetAtr * r.atr).toPrecision(5) });
   const kSel = h('select', {}, ...HORIZONS.map(k => h('option', { value: k, selected: k === P.maxDays ? '' : null }, k + ' days'))), pOut = h('div', {});
-  const calcPlan = () => { const o = planOdds(model, { entry: +eIn.value, stop: +sIn.value, target: +tIn.value, sigma: r.sigma, k: +kSel.value });
+  // Costs come from one place (pt.config.js → paper): the same fee and slippage the paper account pays.
+  const COST = { feeRate: (config.paper && config.paper.feeRate) ?? 0.001, slippage: (config.paper && config.paper.slippage) ?? 0.0005 }, R2 = x => (x >= 0 ? '+' : '−') + Math.abs(x).toFixed(2) + 'R';
+  const calcPlan = () => { const k = +kSel.value, o = planOdds(model, { entry: +eIn.value, stop: +sIn.value, target: +tIn.value, sigma: r.sigma, k, price: r.price, ...COST });
     if (!o) { pOut.replaceChildren(h('p', { class: 'note' }, 'Needs stop < entry < target.')); return; }
-    const verdict = o.expR > 0.03 ? 'Historically positive for a random coin-day with this geometry.' : o.expR < -0.03 ? 'Historically negative: the target is reached too rarely for the reward it pays.' : 'Historically about break-even.';
-    pOut.replaceChildren(h('div', { class: 'kv' },
+    const verdict = o.expR > 0.03 ? 'Historically positive for a random coin-day with this geometry, after costs.' : o.expR < -0.03 ? 'Historically negative after costs: the target is reached too rarely for the reward it pays.' : 'Historically about break-even after costs.';
+    const C = o.calibration, kids = [];
+    // 1. will the entry trade at all? — a separate question from what happens after it does
+    if (o.pending) kids.push(h('div', { class: 'alert warning', style: 'margin-bottom:8px' }, h('span', {}, '!'), h('span', {}, h('b', {}, `The entry is ${sg(o.pending.distancePct)} from the price now — it has to trade there first. `),
+      `A level that far away traded within ${k} days ${pc(o.pending.pFill)} of the time. Everything below applies only once it has, counted from that day — and it is measured from ordinary days, not from days that followed a move like that.`)));
+    kids.push(h('div', { class: 'rb-l' }, h('span', {}, o.pending ? 'Once filled' : 'From this entry')), h('div', { class: 'kv' },
       h('div', { class: 'tile' }, h('div', { class: 'v' }, pc(o.pTarget)), h('div', { class: 'l' }, 'target first'), h('div', { class: 's' }, `needs ${pc(o.breakeven)} to break even at ${o.rr.toFixed(2)}:1`)),
       h('div', { class: 'tile' }, h('div', { class: 'v' }, pc(o.pStop)), h('div', { class: 'l' }, 'stop first')),
-      h('div', { class: 'tile' }, h('div', { class: 'v' }, pc(o.pOpen)), h('div', { class: 'l' }, 'neither by the time limit')),
-      h('div', { class: 'tile' }, h('div', { class: 'v' }, (o.expR >= 0 ? '+' : '−') + Math.abs(o.expR).toFixed(2) + 'R'), h('div', { class: 'l' }, 'average result per trade'), h('div', { class: 's' }, '1R = entry − stop'))),
-      h('p', { class: 'note', style: 'margin-top:8px' }, verdict + (o.clamped ? ' (Stop or target is outside the measured grid — edge value shown.)' : '') + ` Measured on every coin-day since ${model.fittedFrom.slice(0, 4)} with the same stop and target distance in units of daily volatility; rank and events shift this a little — see Events.`)); };
+      h('div', { class: 'tile' }, h('div', { class: 'v' }, pc(o.pOpen)), h('div', { class: 'l' }, 'neither by the time limit'), h('div', { class: 's' }, `closed then at an average ${R2(o.openR)}`)),
+      h('div', { class: 'tile' }, h('div', { class: 'v' }, R2(o.expR)), h('div', { class: 'l' }, 'average result per filled trade, after costs'), h('div', { class: 's' }, '1R = entry − stop'))));
+    // 2. the expectancy, added up from its parts
+    kids.push(h('div', { class: 'scroll', style: 'margin-top:8px' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'How the average adds up'), h('th', {}, 'Chance'), h('th', {}, 'Pays'), h('th', {}, 'Contributes'))),
+      h('tbody', {}, h('tr', {}, h('td', {}, 'Target first'), h('td', {}, pc(o.pTarget)), h('td', { class: 'mono' }, R2(o.rr)), h('td', { class: 'mono' }, R2(o.terms.target))),
+        h('tr', {}, h('td', {}, 'Stop first'), h('td', {}, pc(o.pStop)), h('td', { class: 'mono' }, '−1.00R'), h('td', { class: 'mono' }, R2(o.terms.stop))),
+        h('tr', {}, h('td', {}, `Neither in ${k} days — sold at the close`), h('td', {}, pc(o.pOpen)), h('td', { class: 'mono' }, R2(o.openR)), h('td', { class: 'mono' }, R2(o.terms.open))),
+        h('tr', {}, h('td', {}, `Costs — ${(COST.feeRate * 100).toFixed(2)}% fee + ${(COST.slippage * 100).toFixed(2)}% slippage, in and out`), h('td', {}, '100%'), h('td', { class: 'mono' }, R2(o.terms.costs)), h('td', { class: 'mono' }, R2(o.terms.costs))),
+        h('tr', {}, h('td', {}, h('b', {}, 'Per filled trade')), h('td', {}), h('td', {}), h('td', { class: 'mono' }, h('b', {}, R2(o.expR)))),
+        o.pending ? h('tr', {}, h('td', {}, `Per order placed (fills ${pc(o.pending.pFill)} of the time)`), h('td', {}), h('td', {}), h('td', { class: 'mono' }, R2(o.expRPlaced))) : null))));
+    kids.push(h('p', { class: 'note', style: 'margin-top:8px' }, verdict + (o.clamped ? ' (Stop or target is outside the measured grid — edge value shown.)' : '') + ` Payoffs are in price terms (arithmetic), on every coin-day since ${model.fittedFrom.slice(0, 4)} with the same stop and target distance in units of daily volatility. A stop is counted as filled at the stop; a gap through it loses more. Rank and events shift this a little — see Events.`));
+    // 3. how these odds have actually done
+    if (C) kids.push(h('p', { class: 'note', style: 'margin-top:6px' }, h('b', {}, 'These odds have run optimistic. '), `Checked on ${C.n.toLocaleString('en-US')} plans from ${C.from} on that the tables had not seen (the default plan): target first was predicted ${pc(C.predictedTarget)} and happened ${pc(C.realisedTarget)}; stop first was predicted ${pc(C.predictedStop)} and happened ${pc(C.realisedStop)}${C.predictedR !== null ? `; the average was predicted ${R2(C.predictedR)} and came out ${R2(C.realisedR)}, before costs` : ''}. Read the figures above as a ceiling.`));
+    pOut.replaceChildren(...kids); };
   for (const el of [eIn, sIn, tIn]) el.addEventListener('input', calcPlan); kSel.addEventListener('change', calcPlan);
   $('detail').replaceChildren(h('h2', {}, 'Coin detail'),
     h('div', { class: 'row' }, h('label', {}, 'Coin', sel), h('span', { class: 'note' }, `${fp(r.price)} · ${rankText(r)} · moves ${(r.sigma * 100).toFixed(1)}% a day · ATR ${fp(r.atr)}`)),
@@ -314,7 +356,11 @@ function renderEvents() {
   if (board.market.gate === 'OFF' && board.events.length) kids.push(h('p', { class: 'note' }, 'The exposure gate is OFF — these are relative-strength facts, not a reason to add risk.'));
   if (card && card.recentEvents && card.recentEvents.length) kids.push(h('details', { style: 'margin-top:10px' }, h('summary', {}, `Logged events and how they ended (${card.recentEvents.length} most recent)`),
     h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Day · coin'), h('th', {}, 'Event'), h('th', {}, 'Outcome'), h('th', {}, 'R'))), h('tbody', {}, card.recentEvents.map(e => h('tr', {}, h('td', {}, e.day.slice(5) + ' ', h('b', {}, e.sym)), h('td', {}, `${e.event.toLowerCase()} · ${e.tier}`), h('td', {}, e.outcome), h('td', { class: 'mono' }, e.R === null ? '—' : (e.R >= 0 ? '+' : '') + e.R.toFixed(2)))))))));
-  if (alerts && alerts.length) kids.push(h('details', { style: 'margin-top:10px' }, h('summary', {}, `Alerts sent (${alerts.length})`), ...alerts.slice(-12).reverse().map(a => h('pre', {}, `${a.at.slice(0, 16).replace('T', ' ')} UTC${a.delivered === false ? ' — TELEGRAM FAILED' : ''}\n${a.text}`))));
+  // every alert decided, with what happened to it: delivered (and how long after it was decided), still waiting, failed,
+  // shown here only — or, for alerts from before deliveries were recorded, exactly that
+  const hm = t => String(t).slice(11, 16), dState = a => !('state' in a) ? (a.delivered === false ? 'NOT DELIVERED' : 'delivery not recorded') : a.state === 'delivered' ? `delivered ${hm(a.deliveredAt)} UTC (${Math.max(0, Math.round((Date.parse(a.deliveredAt) - Date.parse(a.at)) / 60e3))} min after it was decided${a.attempts > 1 ? ', attempt ' + a.attempts : ''}${a.possibleDuplicate ? ', may have arrived twice' : ''})`
+    : a.state === 'page-only' ? 'shown here only (no channel set up)' : a.state === 'failed' ? `NOT DELIVERED — ${a.failure || 'failed'}` : `NOT DELIVERED YET — ${a.state}, ${a.attempts} attempt(s)`;
+  if (alerts && alerts.length) kids.push(h('details', { style: 'margin-top:10px' }, h('summary', {}, `Alerts (${alerts.length})${alerts.some(a => 'state' in a && a.delivered === false) ? ' — some not delivered' : ''}`), ...alerts.slice(-12).reverse().map(a => h('pre', {}, `${a.at.slice(0, 16).replace('T', ' ')} UTC — ${dState(a)}${a.decisionClose ? ` · about the close of ${String(new Date(Date.parse(a.decisionClose) - 864e5).toISOString()).slice(0, 10)}` : ''}\n${a.text}`))));
   $('events').replaceChildren(...kids);
 }
 
@@ -332,21 +378,49 @@ function renderScore() {
   const V = model.forecast.validation[model.forecast.validation.chosen], kids = [h('h2', {}, 'Scorecard — is it still true?')];
   const tile = (v, l, sub, meter) => h('div', { class: 'tile' }, h('div', { class: 'v' }, v), h('div', { class: 'l' }, l), sub ? h('div', { class: 's' }, sub) : null, meter ? h('div', { class: 'meter', 'aria-hidden': 'true' }, h('b', { style: `width:${Math.min(100, meter[0] * 100)}%` }), h('u', { style: `left:${meter[1] * 100}%` })) : null);
   if (card && card.daysLogged) {
-    const b7 = card.bands[7], b30 = card.bands[30], r7 = card.rank[7], per = (b, k) => (b.days ? `${b.n} forecasts, but only ≈${Math.max(1, Math.round(b.days / k))} separate ${k}-day periods` : 'none matured yet');
+    const b7 = card.bands[7], b30 = card.bands[30], r7 = card.rank[7], civ = b => (b.ci95 && b.ci95.in80[0] !== null ? ` · 95% interval ${pc(b.ci95.in80[0])}–${pc(b.ci95.in80[1])}` : '');
+    const per = (b, k) => (b.days ? `${b.n} forecasts on ${b.days} days = ${b.samples ? b.samples.periods : Math.floor(b.days / k)} separate ${k}-day period${(b.samples ? b.samples.periods : 2) === 1 ? '' : 's'}${civ(b)}${b.insufficient ? ' · INSUFFICIENT EVIDENCE' : ''}` : 'none matured yet');
     kids.push(h('p', { class: 'note' }, `Live since ${card.firstDay}: ${card.daysLogged} daily close${card.daysLogged === 1 ? '' : 's'} logged. Every forecast is frozen when made and scored when it matures.`),
       h('div', { class: 'kv' },
         tile(b7.n ? pc(b7.in80) : '—', '7-day 80% ranges that held', per(b7, 7) + ' · target 80%', b7.n ? [b7.in80, 0.8] : null),
         tile(b30.n ? pc(b30.in80) : '—', '30-day 80% ranges that held', per(b30, 30) + ' · target 80%', b30.n ? [b30.in80, 0.8] : null),
-        tile(r7.n ? sg(r7.topExcess, 2) : '—', 'best fifth vs market, per 7 days', r7.n ? `${r7.n} days · backtest ${sg(model.rank.horizons[7].test.quintileExcess[4], 2)}` : 'none matured yet'),
+        // both ends of the rank and the gap between them: a best fifth that beats the market says nothing if the worst fifth does too
+        tile(r7.n ? sg(r7.spread, 2) : '—', 'best fifth minus worst fifth, per 7 days', r7.n ? `best ${sg(r7.topExcess, 2)} · worst ${sg(r7.bottomExcess, 2)} vs the market · ${r7.n} overlapping days = ${Math.floor(r7.n / 7)} separate weeks · backtest gap ${sg(model.rank.horizons[7].test.quintileExcess[4] - model.rank.horizons[7].test.quintileExcess[0], 2)}` : 'none matured yet'),
         card.gate ? tile(sg(card.gate.eth.gated), 'ETH held only while the gate was ON', `buy-and-hold ${sg(card.gate.eth.hold)} · ${card.gate.days} days, ${card.gate.switches} switches`) : null));
+    // nominal vs observed: where closes landed against every quantile line — live, and in the test period the tables never saw
+    const covRow = (label, b) => (b && b.coverage ? h('tr', {}, h('td', {}, label), ...b.coverage.map(c => h('td', { class: 'mono' }, (c.observed * 100).toFixed(1) + '%')), h('td', { class: 'mono' }, b.width80Pct !== undefined ? b.width80Pct + '%' : b.width ? b.width.meanPct80 + '%' : '—'), h('td', {}, b.samples ? `${b.samples.forecasts.toLocaleString('en-US')} · ${b.samples.days} · ${b.samples.periods}` : '—')) : null);
+    if (b7.coverage || V.bands[7].coverage) kids.push(h('h3', { style: 'margin-top:14px' }, 'Ranges: nominal vs observed'),
+      h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Share of closes under the…'), ...[5, 10, 25, 50, 75, 90, 95].map(p => h('th', {}, p + '% line')), h('th', {}, '80% band width'), h('th', {}, 'Forecasts · days · separate periods'))),
+        h('tbody', {}, covRow('Live, 7 days', b7), covRow('Live, 30 days', b30), covRow(`Test period (${model.split} on), 7 days`, V.bands[7]), covRow(`Test period, 30 days`, V.bands[30])))),
+      h('p', { class: 'note', style: 'margin-top:4px' }, `Each cell should equal its column: 5% of closes under the 5% line, and so on. Forecasts made on neighbouring days, and for different coins on the same day, move together, so the honest sample size is the number of separate periods — the intervals quoted are resampled in whole blocks of days for that reason. ${b7.insufficient || b30.insufficient ? `Live: fewer than ${b7.minPeriods || 10} separate periods so far — not enough to say whether the ranges are right or wrong, only which way the misses have gone.` : ''}${b7.downside && b7.downside.below10 !== undefined ? ` Live downside misses at 7 days: ${(b7.downside.below10 * 100).toFixed(0)}% of closes under the 10% line, on ${b7.downside.days} days, a median ${b7.downside.medianMissPct}% under it.` : ''}`));
+    // forward results by version: a result belongs to the engine, rules and model that made the forecast
+    if (card.versions && card.versions.length > 1) kids.push(h('h3', { style: 'margin-top:14px' }, 'Forward results by version'), h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Engine · rules · model'), h('th', {}, 'Closes'), h('th', {}, '7-day 80% held'), h('th', {}, '30-day 80% held'), h('th', {}, 'Separate periods (7d / 30d)'))),
+      h('tbody', {}, card.versions.map(tag => { const v = card.byVersion[tag]; return h('tr', {}, h('td', { class: 'mono' }, tag === 'unknown' ? 'version not recorded (before engine 16)' : tag.replace(/\|/g, ' · ')), h('td', {}, v.daysLogged), h('td', { class: 'mono' }, v.bands[7].n ? pc(v.bands[7].in80) : '—'), h('td', { class: 'mono' }, v.bands[30].n ? pc(v.bands[30].in80) : '—'), h('td', {}, `${v.bands[7].samples ? v.bands[7].samples.periods : 0} / ${v.bands[30].samples ? v.bands[30].samples.periods : 0}`)); })))),
+      h('p', { class: 'note', style: 'margin-top:4px' }, 'Results are never pooled across versions to make a version look better or worse: each line is only what that engine, those rules and that model forecast.'));
+    // The policy itself, as money (engine/paper.js): four accounts per coin, same money, same closes, same fill rule.
+    const money = v => '$' + Math.round(v).toLocaleString('en-US'), PN = [['signal', 'Issued signal'], ['gate', 'Gate alone (no tranche)'], ['hold', 'Buy and hold'], ['cash', 'Cash']];
+    if (card.paper && Object.keys(card.paper).length) { const pol = card.paperPolicy || {};
+      kids.push(h('h3', { style: 'margin-top:14px' }, 'The signal as money — paper account'));
+      for (const [sym, S] of Object.entries(card.paper)) { const thin = S.signal.closes < 90;
+        kids.push(h('div', { class: 'scroll', style: 'margin-top:8px' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, `${sym} · ${S.from} → ${S.signal.to} · ${S.signal.closes} close${S.signal.closes === 1 ? '' : 's'}`), h('th', {}, 'Result'), h('th', {}, 'Worst drop'), h('th', {}, 'Now'), h('th', {}, 'Trades'), h('th', {}, 'Fees + slippage'))),
+          h('tbody', {}, PN.map(([k, label]) => h('tr', {}, h('td', {}, label, S[k].pendingOrders ? h('span', { class: 'muted' }, ' · order waiting') : null), h('td', { class: 'mono' }, sg(S[k].returnPct, 2)), h('td', { class: 'mono' }, sg(S[k].maxDrawdownPct, 1)), h('td', { class: 'mono' }, money(S[k].equity)), h('td', {}, S[k].trades), h('td', { class: 'mono' }, '$' + (S[k].fees + S[k].slippage).toFixed(2))))))),
+          (v => (v ? h('p', { class: 'note', style: 'margin-top:4px' }, h('b', {}, v.vsHold.verdict === 'insufficient evidence' ? 'Insufficient evidence. ' : v.vsHold.verdict === 'supported' ? 'Supported against holding. ' : 'No supported edge over holding. '),
+            v.vsHold.verdict === 'insufficient evidence' ? `${S.signal.closes} closes are ${v.vsHold.periods} separate ${v.vsHold.periodDays}-day period${v.vsHold.periods === 1 ? '' : 's'}; ${v.vsHold.minPeriods} are needed before anything is concluded about following the signal — in either direction.`
+              : `Over ${v.vsHold.periods} separate ${v.vsHold.periodDays}-day periods the signal's result minus holding averaged ${sg(v.vsHold.mean * 100, 2)} a period, 95% interval ${sg(v.vsHold.ci95[0] * 100, 2)} to ${sg(v.vsHold.ci95[1] * 100, 2)}. Against the gate alone: ${v.vsGate.verdict}.`)
+            : thin ? h('p', { class: 'note', style: 'margin-top:4px' }, h('b', {}, 'Insufficient evidence. '), `${S.signal.closes} closes and ${S.signal.trades} trade${S.signal.trades === 1 ? '' : 's'} say nothing yet about whether the signal is worth following.`) : null))(S.verdict)); }
+      kids.push(h('p', { class: 'note', style: 'margin-top:6px' }, `Each account starts with ${money(pol.start ?? 10000)} at the same close. A change of target is filled by the first scan at least ${pol.latencySeconds ?? 300} s after its alert was delivered, at the price that scan sees — never at the close it was computed from — with a ${((pol.feeRate ?? 0.001) * 100).toFixed(2)}% fee and ${((pol.slippage ?? 0.0005) * 100).toFixed(2)}% slippage per trade. HALF is fixed units: half the money buys once and those units are left alone; nothing is rebalanced. Worst drop is measured on daily closes.`)); }
+    if (card.signal && Object.keys(card.signal).length) { const rows = Object.entries(card.signal).filter(([, v]) => v.days > 0);
+      kids.push(h('h3', { style: 'margin-top:14px' }, 'The same closes as replay arithmetic'), h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Coin'), h('th', {}, 'Days'), h('th', {}, 'Signal'), h('th', {}, 'Buy and hold'), h('th', {}, 'Changes'))),
+        h('tbody', {}, rows.map(([sym, v]) => h('tr', {}, h('td', {}, h('b', {}, sym)), h('td', {}, v.days), h('td', { class: 'mono' }, sg(v.signalPct, 2)), h('td', { class: 'mono' }, sg(v.holdPct, 2)), h('td', {}, v.changes)))))),
+        h('p', { class: 'note', style: 'margin-top:4px' }, 'Each day\'s move times the exposure logged at the close before it. That prices every change at the very close it was computed from, charges nothing and restores 50% for free every day — a reference figure, not a result anyone could have had. The paper account above is the executable version.')); }
     const ev = Object.entries(card.events); if (ev.length) kids.push(h('div', { class: 'scroll', style: 'margin-top:10px' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Event plans closed'), h('th', {}, 'n'), h('th', {}, 'Avg R'), h('th', {}, 'Winners'), h('th', {}, 'Backtest R'))), h('tbody', {}, ev.map(([k, e]) => { const [id, tier] = k.split('|'); return h('tr', {}, h('td', {}, `${id.toLowerCase()} · ${tier}`), h('td', {}, e.n), h('td', { class: 'mono' }, (e.meanR >= 0 ? '+' : '') + e.meanR.toFixed(2)), h('td', {}, pc(e.win)), h('td', { class: 'mono' }, (m => (m === undefined ? '—' : (m >= 0 ? '+' : '') + m.toFixed(2)))(model.events.byEvent[id]?.tiers[tier]?.all.plan?.meanR))); })))));
   } else kids.push(h('p', { class: 'note' }, 'No live record yet. Once the hourly scan runs (README, step 2) every range, rank and event plan is frozen at the daily close and scored here when it matures — 7 days for the first numbers.'));
   kids.push(h('h3', { style: 'margin-top:14px' }, `Before it was allowed on screen — tested on ${model.split} → ${model.fittedThrough}`),
     h('div', { class: 'kv' }, tile(pc(V.bands[7].in80), '7-day 80% ranges held', `${V.bands[7].n.toLocaleString('en-US')} coin-days · target 80%`, [V.bands[7].in80, 0.8]), tile(pc(V.bands[30].in80), '30-day 80% ranges held', 'target 80%', [V.bands[30].in80, 0.8]),
       tile(pc(V.plan.realisedTarget), 'plans that reached target first', `model said ${pc(V.plan.predictedTarget)} · stops ${pc(V.plan.realisedStop)} vs ${pc(V.plan.predictedStop)}`)),
     h('div', { class: 'rb-l', style: 'margin-top:12px' }, h('span', {}, 'Average 30-day return against the market, by rank fifth')), quintileChart(),
-    h('p', { class: 'note' }, `The range tables were fitted before ${model.split} and scored after it — a true out-of-sample check. The rank and gate rules were chosen with the whole history in view, so for them this period is supporting evidence, not proof; the live record above is the independent test. `),
-    h('p', { class: 'note', style: 'margin-top:6px' }, `Model measured ${model.generatedAt.slice(0, 10)} on ${model.sample.memberDays.toLocaleString('en-US')} coin-days (${model.fittedFrom} → ${model.fittedThrough}). Full tables: `, h('a', { href: `https://github.com/${config.repo}/blob/main/model/REPORT.md` }, 'model/REPORT.md'), ' · why it looks like this: ', h('a', { href: `https://github.com/${config.repo}/blob/main/docs/EVIDENCE.md` }, 'docs/EVIDENCE.md'), '.'));
+    h('p', { class: 'note' }, (PR => `The range tables scored here were fitted on data before ${model.split} only${PR ? `; the kind of table was chosen on ${PR.validation.from} → ${PR.validation.through}, a stretch used for nothing else, and forecasts whose ${PR.purgeDays}-day outcome crossed a boundary were dropped` : ''} — the test period chose nothing. The tables on this page are then refitted on all the data, so their only out-of-sample test is the live record above. The rank and gate rules were chosen with the whole history in view: for them this period is supporting evidence, not proof. `)(model.forecast.validation.procedure)),
+    h('p', { class: 'note', style: 'margin-top:6px' }, `Model ${model.provenance ? model.provenance.modelHash.slice(0, 8) + ' · built ' + model.provenance.builtAt.slice(0, 10) + ' from candles through ' + model.provenance.dataThrough : 'measured ' + model.generatedAt.slice(0, 10)} · ${model.sample.memberDays.toLocaleString('en-US')} coin-days (${model.fittedFrom} → ${model.fittedThrough}). Full tables: `, h('a', { href: `https://github.com/${config.repo}/blob/main/model/REPORT.md` }, 'model/REPORT.md'), ' · why it looks like this: ', h('a', { href: `https://github.com/${config.repo}/blob/main/docs/EVIDENCE.md` }, 'docs/EVIDENCE.md'), '.'));
   $('score').replaceChildren(...kids);
 }
 
@@ -379,10 +453,12 @@ function renderBriefing() {
   const changed = syms.filter(sym => sigs[sym].changedToday);
   const cards = syms.map(sym => { const s = sigs[sym], rec = s.record, chg = s.sincePrice > 0 ? (s.price / s.sincePrice - 1) * 100 : null;
     const flush = s.cap && s.cap.why === 'flush', be = s.mode === 'capitulation' && rec && rec.capitulation && rec.capitulation.byEntry ? rec.capitulation.byEntry[flush ? 'flush' : 'rsi'] : null;
-    const why = s.mode === 'trend' ? `Market trend ${s.trend}/3 — the gate is ON.` : s.mode === 'capitulation' ? `Half-size capitulation buy of ${s.cap.since} at ${fp(s.cap.entry)}, on ${flush ? 'a flush day (a deep drop that closed in the upper half of its range)' : 'the RSI turn'}; the gate is still OFF.` : s.exit ? `Capitulation tranche closed today (${s.exit}).` : `Market trend ${s.trend}/3 — the gate is OFF.`;
+    const why = s.mode === 'trend' ? `Market trend ${s.trend}/3 — the gate is ON.` : s.mode === 'capitulation' && !s.cap ? 'Half-size capitulation tranche; its entry and stop are not on record. The gate is still OFF.' : s.mode === 'capitulation' ? `Half-size capitulation buy of ${s.cap.since} at ${fp(s.cap.entry)}, on ${flush ? 'a flush day (a deep drop that closed in the upper half of its range)' : 'the RSI turn'}; the gate is still OFF.` : s.exit ? `Capitulation tranche closed today (${s.exit}).` : `Market trend ${s.trend}/3 — the gate is OFF.`;
     return h('div', { class: 'sig' + (s.changedToday ? ' chg' : '') },
       h('div', { class: 'h' }, h('span', {}, h('b', {}, sym), ' ', h('span', { class: 'mono' }, fp(s.price))),
         h('span', { class: 'act ' + actClass(s.action) }, h('i', { 'aria-hidden': 'true' }), s.action, ' · ', Math.round(s.exposure * 100) + '%')),
+      s.shallow ? h('div', { class: 'note', style: 'margin-top:4px' }, h('b', {}, 'History too short. '), 'Too few daily candles reached the scan for this coin\'s 200-day EMA, so the half-size buy and its target exit were not evaluated at this close. The stop and the time limit were.') : null,
+      s.carried ? h('div', { class: 'note', style: 'margin-top:4px' }, h('b', {}, 'Carried. '), s.carried === 'no-tranche' ? 'This size is on record with no entry or stop, so the stop and the exit rules cannot be applied to it. The target is kept as issued until the record is repaired or the gate turns ON.' : 'No candle for this coin at this close: the target issued before is kept, not recomputed.') : null,
       h('div', { class: 'note', style: 'margin-top:4px' }, why, ' ', s.changedToday ? h('b', {}, 'Changed at this close.') : `Since ${s.since} at ${fp(s.sincePrice)} (${sg(chg)}).`),
       signalChart(sym, s),
       h('ul', {}, ...s.next.map(n => h('li', {}, h('b', {}, n.to > s.exposure ? (s.exposure === 0 ? 'BUY ' : 'ADD ') + Math.round(n.to * 100) + '%' : (n.to === 0 ? 'SELL all' : 'TRIM')), ' when ' + n.when))),
@@ -393,107 +469,162 @@ function renderBriefing() {
   const caps = syms.map(sym => sigs[sym].record && sigs[sym].record.capture).filter(c => c && c.rallyShare !== null && c.fallShare !== null);
   const span = k => { const v = caps.map(c => Math.round(c[k] * 100)); return Math.min(...v) === Math.max(...v) ? v[0] + '%' : `${Math.min(...v)}–${Math.max(...v)}%`; };
   const capText = caps.length ? `: over its history it caught a median ${span('rallyShare')} of each big rally (by coin) and took ${span('fallShare')} of each big fall.` : '.';
+  const I = board.issued, when = t => (t ? String(t).slice(0, 16).replace('T', ' ') + ' UTC' : 'time not recorded'), M = (I && I.meta) || {};
+  const stamp = !I ? 'Replay under today\'s rules — not issued.'
+    : I.source === 'issued' ? (M.adopted ? `Issued record, adopted from the ${M.adopted} when engine ${M.engine || '?'} took over (${when(I.firstPublishedAt)}).` : `Issued ${when(M.issuedAt || I.firstPublishedAt)}${M.late ? ' — late' : ''} · engine ${M.engine || '?'}${I.inputHash ? ' · inputs ' + I.inputHash.slice(0, 8) : ''}.`)
+    : I.source === 'provisional' ? `Provisional — the record is issued through ${I.lastIssued}.` : `Replay — the issued record ends at ${I.day}.`;
   $('briefing').replaceChildren(h('h2', {}, 'Daily briefing — close of ' + board.asOf),
+    h('p', { class: 'note', style: 'margin-bottom:6px' }, h('b', {}, stamp), ' Each word (BUY, HOLD, SELL…) compares this close with the target issued at the close before.'),
     h('p', { class: 'note', style: 'margin-bottom:10px' }, changed.length ? h('b', {}, `Changed today: ${changed.map(sym => `${sym} ${sigs[sym].action}`).join(', ')}. `) : 'No changes at this close. ',
-      `Signals only change at the daily close; the next one is ${new Date(nextCloseAt()).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} your time. Market trend ${m.trend}/3, gate ${m.gate} for ${m.gateDays} days. Shaded on each chart: when the signal was in (dark = 100%, light = 50% capitulation tranche); green dot = buy, red dot = sell. It will not catch the exact top or bottom${capText}`),
+      `Signals only change at the daily close; the next one is ${new Date(nextCloseAt()).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} your time. Market trend ${m.trend}/3, gate ${m.gate}${m.gateDays ? ` for ${m.gateDays} days` : ''}. Shaded on each chart: when the signal was in (dark = 100%, light = 50% capitulation tranche); green dot = buy, red dot = sell. It will not catch the exact top or bottom${capText}`),
     h('div', { class: 'brief' }, cards));
 }
 
+// How the downside touch table did on data it had not seen: where it said p, how often it happened.
+function touchCaveat() {
+  const V = model.forecast.validation[model.forecast.validation.chosen], rows = V && V.touch && V.touch.down30 ? V.touch.down30.filter(b => b.n > 200 && b.predicted >= 0.03 && b.predicted <= 0.5) : [];
+  if (!rows.length || !rows.every(b => b.realised >= b.predicted)) return '';
+  return ` Read ‡ as a floor: from ${model.split} on, 30-day drops were reached more often than this table said (${rows.map(b => `${Math.round(b.predicted * 100)}% → ${Math.round(b.realised * 100)}%`).join(', ')}).`;
+}
+
 /* ───────── position guard ─────────
-   One wallet's lending position, read straight from the chain in this browser (engine/aave4.js: public eth_call
+   One wallet's lending positions, read straight from the chain in this browser (engine/aave4.js: public eth_call
    requests, nothing signed) and worked out by engine/position.js. The address is typed here, kept in this
-   browser's storage and sent to the RPC endpoints in pt.config.js → position.rpc — nowhere else. */
-const G = config.position || null, WKEY = 'pt.guard.wallet';
+   browser's storage and sent to the RPC endpoints in pt.config.js → position[].rpc — nowhere else.
+   Order of every render: is the snapshot current and complete (position.js → assess)? Only then is anything
+   concluded — "no debt" included. Boundaries are arithmetic; touch frequencies are history; they are labelled apart. */
+const GUARDS = [].concat(config.position || []).filter(Boolean), WKEY = 'pt.guard.wallet';
 let wallet = ''; try { wallet = localStorage.getItem(WKEY) || ''; } catch { /* storage blocked: the address lasts for this page view only */ }
-const setWallet = v => { wallet = v; try { if (v) localStorage.setItem(WKEY, v); else localStorage.removeItem(WKEY); } catch { /* same */ } guard = { pos: null, err: null, busy: false }; renderGuard(); if (v) loadGuard(); };
-let guard = { pos: null, err: null, busy: false };
+const guards = GUARDS.map(() => ({ pos: null, err: null, busy: false }));
+const setWallet = v => { wallet = v; try { if (v) localStorage.setItem(WKEY, v); else localStorage.removeItem(WKEY); } catch { /* same */ } guards.forEach(g => Object.assign(g, { pos: null, err: null, busy: false })); renderGuards(); if (v) GUARDS.forEach((_, k) => loadGuard(k)); };
 const usd = v => (v < 0 ? '−$' : '$') + Math.round(Math.abs(v)).toLocaleString('en-US');
 const qty = v => (v >= 1000 ? v.toLocaleString('en-US', { maximumFractionDigits: 0 }) : v >= 10 ? v.toFixed(2) : v.toFixed(3));
-async function loadGuard() {
-  if (!G || !isAddress(wallet) || guard.busy) return;
-  guard.busy = true; const asked = wallet;
-  try { const pos = await readPosition({ rpc: G.rpc, spoke: G.spoke, wallet, coins: G.coins }); if (asked === wallet) guard = { pos, err: null, busy: false }; }
-  catch (e) { if (asked === wallet) guard = { pos: guard.pos, err: String(e && e.message || e), busy: false }; }
-  guard.busy = false; renderGuard();
+async function loadGuard(k) {
+  const G = GUARDS[k], g = guards[k]; if (!G || !isAddress(wallet) || g.busy) return;
+  g.busy = true; const asked = wallet;
+  try { const pos = await readPosition({ rpc: G.rpc, spoke: G.spoke, wallet, coins: G.coins, stable: G.stable || [], chainId: G.chainId ?? null }); if (asked === wallet) { g.pos = pos; g.err = null; } }
+  catch (e) { if (asked === wallet) g.err = String(e && e.message || e); }
+  g.busy = false; renderGuards();
 }
-function renderGuard() {
-  const el = $('guard'), bn = $('guardBanner'); if (!G) { el.hidden = true; bn.replaceChildren(); return; }
-  el.hidden = false;
-  const head = (...right) => h('div', { class: 'gh' }, h('h2', {}, 'Position guard — ' + G.market), h('span', { class: 'note' }, ...right));
-  if (!isAddress(wallet)) {
-    const inp = h('input', { class: 'addr', type: 'text', placeholder: '0x… wallet address', 'aria-label': 'wallet address', autocomplete: 'off', spellcheck: 'false' }), msg = h('span', { class: 'note' });
-    const go = () => { const v = inp.value.trim(); if (isAddress(v)) setWallet(v); else msg.textContent = 'That is not a wallet address (0x followed by 40 characters).'; };
-    inp.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
-    bn.replaceChildren();
-    el.replaceChildren(head(), h('p', { class: 'note' }, 'Watch a borrowing position on this lending market: its health factor, the liquidation line, how often a line that far away has traded, what a liquidation would take and what moves the line. Read-only — nothing is signed and no wallet is connected.'),
-      h('div', { class: 'row' }, inp, h('button', { onclick: go }, 'Watch'), msg),
-      h('p', { class: 'note muted' }, 'The address is kept in this browser only and is sent to the public Avalanche RPC to read the position — not to PrecisionTimer, and it is never written to the repository.'));
-    return;
-  }
+const utcTime = s => new Date(s * 1000).toISOString().slice(11, 19) + ' UTC';
+function guardCard(k, banners) {
+  const G = GUARDS[k], g = guards[k], P = g.pos, el = h('section', { class: 'card', id: k ? 'guard' + k : 'guard' });
   const short = wallet.slice(0, 6) + '…' + wallet.slice(-4), forget = h('button', { onclick: () => setWallet(''), title: 'Remove the address from this browser' }, 'Forget');
-  const P = guard.pos;
-  if (!P) { bn.replaceChildren(); el.replaceChildren(head(short, ' ', forget), h('p', { class: 'note' }, guard.err ? `Could not read the position: ${guard.err}. Trying again every ${G.refreshSeconds} seconds.` : 'Reading the position from the chain…')); return; }
-  const R = positionReport(P, { targets: G.targets }), legOf = c => P.legs.find(l => l.sym === c), main = R.main;
-  const age = h('span', {}, `block ${P.block.toLocaleString('en-US')} · read ${ago(new Date(P.at).toISOString())}`);
-  const byValue = (a, b) => b.amount * b.price - a.amount * a.price;
-  const holdings = P.legs.slice().sort(byValue).map(l => `${qty(l.amount)} ${l.sym}`).join(' · ') || 'none', owed = P.debts.slice().sort(byValue).filter(d => d.value >= 1).map(d => `${Math.round(d.amount).toLocaleString('en-US')} ${d.token}`).join(' · ') || 'none';
-  if (!(P.debt > 0)) { bn.replaceChildren(); el.replaceChildren(head(short, ' ', forget), h('p', { class: 'note' }, `No debt on this market — nothing can be liquidated. Supplied: ${[...P.legs, ...P.idle].map(l => `${qty(l.amount)} ${l.sym}`).join(' · ') || 'nothing'}. `, age)); return; }
-  // the legs must add up to the market's own health factor; if they do not, show the market's number and no lines
-  if (!(P.check.diff < 0.002)) { bn.replaceChildren(); el.replaceChildren(head(short, ' ', forget),
+  const head = h('div', { class: 'gh' }, h('h2', {}, 'Position guard — ' + G.market), h('span', { class: 'note' }, short, ' ', forget));
+  const every = Math.max(20, G.refreshSeconds || 60);
+  const scope = h('p', { class: 'note muted', style: 'margin-top:8px' }, `Monitoring scope: this panel re-reads the chain every ${every} seconds only while this page is open and visible. It is not a background alarm — nothing watches the position when the page is closed, asleep or offline.`);
+  if (!P) { el.append(head, h('p', { class: 'note' }, g.err ? `Could not read the position: ${g.err}. Trying again every ${every} seconds. Nothing is concluded until a read succeeds.` : 'Reading the position from the chain…'), scope); return el; }
+  const R = positionReport(P, { targets: G.targets }), legOf = c => P.legs.find(l => l.sym === c) || R.debts.find(d => d.sym === c), main = R.main;
+  const prices = board ? Object.fromEntries(all().map(r => [r.sym, r.price])) : {};
+  const A = assess(P, R, { now: Date.now(), maxReadAgeS: G.maxReadAgeSeconds, maxBlockAgeS: G.maxBlockAgeSeconds, maxOracleAgeS: G.maxOracleAgeSeconds, oracleTol: G.oracleTolerance, chainId: G.chainId ?? null, prices });
+  const asOf = `block ${P.block.toLocaleString('en-US')}${P.blockTime ? ' · block time ' + utcTime(P.blockTime) : ''} · read ${ago(new Date(P.at).toISOString())}`;
+  const whyList = list => h('ul', { style: 'margin:6px 0 0;padding-left:18px;font-size:12.5px;color:var(--txt2)' }, ...list.map(w => h('li', {}, w.text)));
+  const hfText = Number.isFinite(R.hf) ? R.hf.toFixed(3) : '∞';
+  // 1. not current → nothing is concluded, whatever the old snapshot says (a debt-free one too)
+  if (A.stale) {
+    banners.push(h('div', { class: 'alert critical' }, h('span', {}, '✕'), h('span', {}, h('b', {}, `Position guard (${G.market}): not current. `), A.why.filter(w => w.stale)[0].text + '. No safety conclusion is shown. ', h('a', { href: '#' + el.id }, 'Details ↓'))));
+    el.append(head, h('div', { class: 'hero' }, h('span', { class: 'big', style: 'color:var(--txt3)' }, '—'), h('span', { class: 'lbl' }, 'no current health factor'), h('span', { class: 'chip st-critical', style: 'white-space:normal' }, h('span', { class: 'dot' }), 'stale — nothing is concluded')),
+      h('div', { class: 'alert critical' }, h('span', {}, '✕'), h('span', {}, h('b', {}, 'This snapshot is not current. '), g.err ? `The last read failed (${g.err}). ` : '', 'An answer from an endpoint is not proof of a fresh chain, and an old snapshot — even one with no debt — says nothing about now.', whyList(A.why.filter(w => w.stale)))),
+      h('p', { class: 'note' }, `Last successful read, for reference only (${asOf}): health factor ${hfText}, debt ${usd(R.debt)}, collateral ${usd(R.collateral)}.`), scope);
+    return el;
+  }
+  const gapNote = A.ok ? null : h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Incomplete assessment. '), 'What follows covers only what could be read and repriced; "no boundary within reach" here is not a statement of safety.', whyList(A.why)));
+  // 2. no debt (current snapshot only)
+  if (!(P.debt > 0)) { el.append(head, gapNote, h('p', { class: 'note' }, `No debt on this market at ${asOf}, so nothing can be liquidated at that block. Supplied: ${[...P.legs, ...P.idle].map(l => `${qty(l.amount)} ${l.sym}`).join(' · ') || 'nothing'}.`), scope); return el; }
+  // 3. the legs must add up to the market's own health factor; if they do not, show the market's number and no boundaries
+  if (!(P.check.diff < 0.002)) { el.append(head,
     h('div', { class: 'hero' }, h('span', { class: 'big' }, Number.isFinite(P.chain.hf) ? P.chain.hf.toFixed(3) : '—'), h('span', { class: 'lbl' }, 'health factor, as the market reports it')),
-    h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'The parts do not add up to that number. '), `Collateral and debt read from the chain give ${P.check.hf.toFixed(3)}, so no liquidation line is drawn. Check the position on the lending market's own page.`)), h('p', { class: 'note' }, age)); return; }
-  // odds a level trades: the coin's own measured table (engine/forecast.js), from the oracle price, with the board's volatility
+    h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'The parts do not add up to that number. '), `Collateral and debt read from the chain give ${P.check.hf.toFixed(3)}, so no boundary is drawn. Check the position on the lending market's own page.`)), h('p', { class: 'note' }, asOf), scope); return el; }
+  const byValue = (a, b) => b.amount * b.price - a.amount * a.price;
+  const holdings = P.legs.slice().sort(byValue).map(l => `${qty(l.amount)} ${l.sym}`).join(' · ') || 'none', owed = P.debts.slice().sort(byValue).filter(d => d.value >= 1).map(d => `${d.amount >= 100 ? Math.round(d.amount).toLocaleString('en-US') : qty(d.amount)} ${d.token}`).join(' · ') || 'none';
+  // historical touch frequency of ONE coin's level: the coin's own measured table (engine/forecast.js), from the oracle price, with the board's volatility
   const odds = (coin, level, k) => { const r = board && rowOf(coin), l = legOf(coin); return r && l && r.sigma > 0 && level > 0 ? touchProb(model, l.price, level, r.sigma, k) : null; };
   const far = (coin, level) => { const r = board && rowOf(coin), l = legOf(coin); return !!(r && l && r.sigma > 0 && level > 0 && isExtrapolated(l.price, level, r.sigma)); };
   const po = (coin, level, k) => { const v = odds(coin, level, k); return v === null ? '—' : (v < 0.005 ? '<1%' : pc(v)) + (far(coin, level) ? '*' : ''); };
-  const L0 = R.lines[0], reach = L0 && L0.drop !== null, c0 = reach ? L0.moving[0] : null, o7 = reach ? odds(c0, L0.prices[c0], 7) : null;
-  const st = R.hf < 1 ? 'critical' : !reach ? 'good' : o7 === null ? 'warning' : o7 >= G.status.critical ? 'critical' : o7 >= G.status.serious ? 'serious' : o7 >= G.status.warning ? 'warning' : 'good';
-  const chipText = R.hf < 1 ? 'under 1.00 — can be liquidated now' : !reach ? 'no liquidation line within reach' : `line ${pc(L0.drop, 1)} away${o7 === null ? '' : ` · trades within 7 days ${pc(o7)} of the time`}`;
+  const away = L => (L.k === null ? '—' : L.dir === 'up' ? '+' + pc(L.rise, 1) : '−' + pc(L.drop, 1));
+  const L0 = R.lines[0], reach = !!(L0 && L0.k !== null), c0 = reach ? L0.moving[0] : null, o7 = reach ? odds(c0, L0.prices[c0], 7) : null, dist0 = reach ? (L0.dir === 'up' ? L0.rise : L0.drop) : null;
+  const st = R.hf < 1 ? 'critical' : !A.ok ? 'warning' : !reach ? 'good' : o7 === null ? 'warning' : o7 >= G.status.critical ? 'critical' : o7 >= G.status.serious ? 'serious' : o7 >= G.status.warning ? 'warning' : 'good';
+  const chipText = R.hf < 1 ? 'under 1.00 — can be liquidated now' : !A.ok ? 'incomplete assessment — see below' : !reach ? 'no price boundary within reach' : `boundary ${pc(dist0, 1)} ${L0.dir === 'up' ? 'above' : 'away'}${o7 === null ? '' : ` · ${c0} has traded that far within 7 days ${pc(o7)} of the time`}`;
   const two = (a, b) => h('td', {}, a, b ? h('div', { class: 'sub' }, b) : null);
-  const lineName = L => (L.moving.length > 1 ? 'All fall together' : `${L.moving[0]} alone`);
-  const priceCell = px => h('td', {}, ...R.coins.filter(c => c in px).flatMap((c, k) => [k ? h('br') : null, `${c} ${fp(px[c])}`]));
-  const lineRows = [h('tr', {}, h('td', {}, 'Now'), priceCell(Object.fromEntries(R.coins.map(c => [c, legOf(c).price]))), h('td', {}, ''), h('td', {}, ''), h('td', {}, '')),
-    ...R.lines.map(L => h('tr', {}, h('td', {}, lineName(L)), L.drop === null ? h('td', {}, 'cannot be reached') : priceCell(L.prices),
-      h('td', {}, L.drop === null ? '—' : '−' + pc(L.drop, 1)), h('td', {}, L.drop === null ? '—' : po(L.moving[0], L.prices[L.moving[0]], 7)), h('td', {}, L.drop === null ? '—' : po(L.moving[0], L.prices[L.moving[0]], 30))))];
+  const lineName = L => (L.moving.length > 1 ? 'All move together' : `${L.moving[0]} alone`);
+  const priceCell = px => h('td', {}, ...R.coins.filter(c => c in px).flatMap((c, j) => [j ? h('br') : null, `${c} ${fp(px[c])}`]));
+  const nowPx = Object.fromEntries(R.coins.map(c => [c, (legOf(c) || {}).price]).filter(([, p]) => p > 0));
+  const lineRows = [h('tr', {}, h('td', {}, 'Now'), priceCell(nowPx), h('td', {}, ''), h('td', {}, ''), h('td', {}, '')),
+    ...R.lines.map(L => h('tr', {}, h('td', {}, lineName(L)), L.k === null ? h('td', {}, 'no price reaches it') : priceCell(L.prices),
+      h('td', {}, away(L)), h('td', {}, L.k === null ? '—' : po(L.moving[0], L.prices[L.moving[0]], 7)), h('td', {}, L.k === null ? '—' : po(L.moving[0], L.prices[L.moving[0]], 30))))];
   const hitRows = R.atLine.map(x => h('tr', {}, two(`${qty(x.amount)} ${x.sym}`, x.all ? 'all of it' : null), h('td', {}, usd(x.repaid)), two(usd(x.penalty), pc(x.bonus - 1, 2) + ' of the debt repaid'), h('td', {}, Number.isFinite(x.hfAfter) ? x.hfAfter.toFixed(2) : '—')));
-  const tgtRows = R.targets.map(t => { const lv = t.line && t.line.drop !== null && main ? t.line.prices[main] : null;
-    return h('tr', {}, h('td', {}, t.hf.toFixed(2)), h('td', {}, usd(t.repay)), t.sell ? two(`${qty(t.sell.amount)} ${t.sell.sym}`, usd(t.sell.value)) : h('td', {}, 'not enough'),
-      lv === null ? h('td', {}, 'none') : two(fp(lv), '−' + pc(t.line.drop, 1)), h('td', {}, lv === null ? '—' : po(main, lv, 30))); });
+  const bCell = L => { const lv = L && L.k !== null && main && main in L.prices ? L.prices[main] : null; return lv === null ? h('td', {}, 'none') : two(fp(lv), away(L)); };
+  const unverified = R.targets.some(t => t.sell && t.sell.basis !== 'latest');
+  const tgtRows = R.targets.map(t => h('tr', {}, h('td', {}, t.hf.toFixed(2)), h('td', {}, usd(t.repay)), bCell(t.line),
+    t.sell ? two(`${qty(t.sell.amount)} ${t.sell.sym}${t.sell.basis === 'latest' ? '' : ' †'}`, usd(t.sell.value)) : h('td', {}, 'not enough'), t.sell ? bCell(t.sell.line) : h('td', {}, '—')));
   const row = main && board ? rowOf(main) : null, sig = main && board && board.signals ? board.signals[main] : null, lineMain = reach && main in L0.prices ? L0.prices[main] : null;
   const contrast = [];
   if (R.leverage) contrast.push(`This position is ${R.leverage.toFixed(1)}× long: each 1% the collateral falls takes about ${R.leverage.toFixed(1)}% off your equity.`);
   if (sig) contrast.push(` The timer's ${main} signal is ${sig.action} — ${Math.round(sig.exposure * 100)}% of an allocation, with no borrowing${board.market.gate === 'OFF' ? '; the exposure gate is OFF' : ''}.`);
-  if (sig && sig.cap && lineMain !== null) contrast.push(sig.cap.stop < lineMain ? ` Its stop is a daily close below ${fp(sig.cap.stop)} — under this position's line (${fp(lineMain)}), so the position is liquidated before that stop is reached.` : ` Its stop is a daily close below ${fp(sig.cap.stop)}, above this position's line (${fp(lineMain)}).`);
-  bn.replaceChildren(...(st === 'critical' || st === 'serious' ? [h('div', { class: 'alert ' + (st === 'critical' ? 'critical' : 'warning') }, h('span', {}, st === 'critical' ? '✕' : '!'), h('span', {}, h('b', {}, `Position guard: health factor ${R.hf.toFixed(3)}. `),
-    R.hf < 1 ? 'Under 1.00 — it can be liquidated now.' : `The liquidation line is ${pc(L0.drop, 1)} away${lineMain !== null ? ` (${main} ${fp(lineMain)})` : ''}${o7 === null ? '' : `; a line that close has traded within 7 days ${pc(o7)} of the time`}. `, h('a', { href: '#guard' }, 'Details ↓')))] : []));
+  if (sig && sig.cap && lineMain !== null) contrast.push(sig.cap.stop < lineMain ? ` Its stop is a daily close below ${fp(sig.cap.stop)} — under this position's boundary (${fp(lineMain)}), so the position is liquidated before that stop is reached.` : ` Its stop is a daily close below ${fp(sig.cap.stop)}, above this position's boundary (${fp(lineMain)}).`);
+  if ((st === 'critical' || st === 'serious') && R.hf >= 1 && A.ok) banners.push(h('div', { class: 'alert ' + (st === 'critical' ? 'critical' : 'warning') }, h('span', {}, st === 'critical' ? '✕' : '!'), h('span', {}, h('b', {}, `Position guard (${G.market}): health factor ${R.hf.toFixed(3)}. `),
+    `The boundary is ${pc(dist0, 1)} away${lineMain !== null ? ` (${main} ${fp(lineMain)})` : ''}${o7 === null ? '' : `; ${c0} has traded that far within 7 days ${pc(o7)} of the time`}. `, h('a', { href: '#' + el.id }, 'Details ↓'))));
+  if (R.hf < 1) banners.push(h('div', { class: 'alert critical' }, h('span', {}, '✕'), h('span', {}, h('b', {}, `Position guard (${G.market}): health factor ${R.hf.toFixed(3)}. `), 'Under 1.00 — it can be liquidated now. ', h('a', { href: '#' + el.id }, 'Details ↓'))));
+  if (!A.ok && R.hf >= 1) banners.push(h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, `Position guard (${G.market}): incomplete assessment. `), A.why[0].text + '. ', h('a', { href: '#' + el.id }, 'Details ↓'))));
   const table = (heads, rows) => h('div', { class: 'scroll' }, h('table', { class: 'gt' }, h('thead', {}, h('tr', {}, ...heads.map(t => h('th', {}, t)))), h('tbody', {}, rows)));
-  el.replaceChildren(...[head(short, ' ', forget),
+  const C = R.conditions, cfList = P.legs.map(l => `${l.sym} ${pc(l.cf)}`).join(', ');
+  const condText = !C.known ? `Collateral settings this wallet is held to: ${cfList}. The market's latest settings could not be read, so what a borrow or a withdrawal would do to them is unknown.`
+    : C.changed.length ? `Collateral settings this wallet is held to: ${cfList}. The market's latest differ — ${C.changed.map(c => `${c.sym} ${pc(c.stored.cf)} → ${pc(c.latest.cf)}`).join(', ')}. A borrow, a withdrawal or switching a collateral off moves the wallet to the latest ones: the same position would then read ${C.hfLatest.toFixed(3)} instead of ${R.hf.toFixed(3)}.`
+    : `Collateral settings this wallet is held to: ${cfList} — the same as the market's latest today, so a borrow or a withdrawal would not change them. If the market lowers them later, the next borrow or withdrawal applies the lower ones.`;
+  el.append(...[head,
     h('div', { class: 'hero' }, h('span', { class: 'big' }, R.hf.toFixed(3)), h('span', { class: 'lbl' }, 'health factor · liquidation under 1.00'), h('span', { class: 'chip st-' + st, style: 'white-space:normal' }, h('span', { class: 'dot' }), chipText)),
-    guard.err ? h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Not refreshed. '), `The last read failed (${guard.err}); these numbers are from ${ago(new Date(P.at).toISOString())}.`)) : null,
+    g.err ? h('div', { class: 'alert warning' }, h('span', {}, '!'), h('span', {}, h('b', {}, 'Not refreshed. '), `The last read failed (${g.err}); these numbers are from ${ago(new Date(P.at).toISOString())} and stop being shown as current after ${G.maxReadAgeSeconds || 180} seconds.`)) : null,
+    gapNote,
     h('div', { class: 'kv' },
       h('div', { class: 'tile' }, h('div', { class: 'v' }, usd(R.collateral)), h('div', { class: 'l' }, 'collateral'), h('div', { class: 's' }, holdings)),
       h('div', { class: 'tile' }, h('div', { class: 'v' }, usd(R.debt)), h('div', { class: 'l' }, 'debt'), h('div', { class: 's' }, owed)),
       h('div', { class: 'tile' }, h('div', { class: 'v' }, usd(R.net)), h('div', { class: 'l' }, 'yours'), h('div', { class: 's' }, 'collateral − debt')),
       h('div', { class: 'tile' }, h('div', { class: 'v' }, R.leverage ? R.leverage.toFixed(1) + '×' : '—'), h('div', { class: 'l' }, 'leverage'), h('div', { class: 's' }, `${pc(R.avgCf)} of the collateral counts`))),
-    R.lines.length ? h('h3', { style: 'margin-top:14px' }, 'Liquidation line — and how often a line that far away has traded') : h('p', { class: 'note', style: 'margin-top:10px' }, 'None of the collateral is a market coin on the board, so no price line is drawn.'),
-    R.lines.length ? table(['If', 'Line', 'Away', 'Within 7 days', '30 days'], lineRows) : null,
-    row && lineMain !== null ? h('div', { class: 'gbar' }, h('div', { class: 'rb-l' }, h('span', {}, `${main}, next 7 days — 80% range (bright: 50%)`), h('span', {}, 'median ' + fp(row.bands[7]?.p50))), rangeBar(row, 7, { level: lineMain, label: 'liquidation' })) : null,
-    hitRows.length ? h('h3', { style: 'margin-top:14px' }, 'If the line is hit — one liquidation') : null,
+    R.lines.length ? h('h3', { style: 'margin-top:14px' }, 'Deterministic boundary — the prices at which the health factor is exactly 1.00') : h('p', { class: 'note', style: 'margin-top:10px' }, 'Nothing here is priced off a coin on the board, so no price boundary is drawn. That is a gap in what this panel covers, not a finding of safety.'),
+    R.lines.length ? table(['If', 'Boundary', 'Away', 'Historical touch, 7 days ‡', '30 days ‡'], lineRows) : null,
+    R.lines.length ? h('p', { class: 'note muted', style: 'margin-top:6px' }, `The boundary is arithmetic on this block's balances: collateral and any debt in a market coin are repriced together, quantities and settings unchanged, no interest added. ‡ is history, not a forecast for this position: how often that one coin, at its present volatility, has traded that far from its price within the period${model.fittedFrom ? ` since ${model.fittedFrom.slice(0, 4)}` : ''}. It is not a liquidation probability — it knows nothing of how the coins move together, of the oracle, or of changes to the market's settings. * = further than anything measured.${touchCaveat()}`) : null,
+    row && lineMain !== null ? h('div', { class: 'gbar' }, h('div', { class: 'rb-l' }, h('span', {}, `${main}, next 7 days — 80% range (bright: 50%)`), h('span', {}, 'median ' + fp(row.bands[7]?.p50))), rangeBar(row, 7, { level: lineMain, label: 'boundary' })) : null,
+    hitRows.length ? h('h3', { style: 'margin-top:14px' }, 'If the boundary is hit — one liquidation') : null,
     hitRows.length ? table(['Collateral taken', 'Debt repaid', 'Cost to you', 'Health factor after'], hitRows) : null,
-    tgtRows.length ? h('h3', { style: 'margin-top:14px' }, 'To move the line') : null,
-    tgtRows.length ? table(['Health factor', 'Repay', `or sell ${main || 'collateral'} and repay`, `${main || ''} line`.trim(), 'Within 30 days'], tgtRows) : null,
-    contrast.length ? h('p', { class: 'note', style: 'margin-top:12px' }, ...contrast) : null,
-    h('p', { class: 'note muted', style: 'margin-top:8px' }, `Health factor = Σ (collateral × price × the share that counts) ÷ debt; the market's own figure is ${P.chain.hf.toFixed(4)}. Prices are the lending market's oracle prices, which can sit a fraction of a percent from exchange prices. `,
-      `A liquidation repays the debt that brings the health factor back to ${P.liq.targetHf}; when a position has more than one collateral, the liquidator picks which to take. Odds are how often a level that far away, for a coin this volatile, has traded within the period${model.fittedFrom ? ` since ${model.fittedFrom.slice(0, 4)}` : ''} — ${c0 || 'the main coin'}'s for the first line; * = further than anything measured. "Together" means every market coin falls by the same share; selling counts no swap cost. `, age, '.')].filter(Boolean));
+    tgtRows.length ? h('h3', { style: 'margin-top:14px' }, 'To move the boundary — two different operations') : null,
+    tgtRows.length ? table(['Health factor', 'Repay with outside money', `${main || ''} boundary after`.trim(), `or sell ${main || 'collateral'} and repay`, `${main || ''} boundary after`.trim()], tgtRows) : null,
+    tgtRows.length ? h('p', { class: 'note muted', style: 'margin-top:6px' }, 'Both reach the same health factor today, but they leave different collateral and debt, so each has its own boundary afterwards (the two coincide only when every collateral is a market coin and the whole debt is in stablecoins). Repaying changes no settings. Selling collateral means withdrawing it first, and a withdrawal moves the wallet to the market\'s latest collateral settings — the sale is worked out under those. ',
+      unverified ? '† The latest settings could not be read: that figure is hypothetical arithmetic under the stored ones. ' : '', 'These are end states with no swap cost or slippage, not a previewed transaction: the lending market\'s own interface shows what it will accept.') : null,
+    h('p', { class: 'note', style: 'margin-top:12px' }, condText),
+    contrast.length ? h('p', { class: 'note', style: 'margin-top:8px' }, ...contrast) : null,
+    h('p', { class: 'note muted', style: 'margin-top:8px' }, `Health factor = Σ (collateral × price × the share that counts) ÷ debt; the market's own figure is ${P.chain.hf.toFixed(4)}. Prices are the lending market's oracle prices at ${asOf}${P.blockHash ? ' (' + P.blockHash.slice(0, 10) + '…)' : ''}, checked against each feed's last update and the board's exchange price. `,
+      `A liquidation repays the debt that brings the health factor back to ${P.liq.targetHf}; when a position has more than one collateral, the liquidator picks which to take.`),
+    scope].filter(Boolean));
+  return el;
+}
+function renderGuards() {
+  const box = $('guards'), bn = $('guardBanner'); if (!box) return;
+  if (!GUARDS.length) { box.replaceChildren(); bn.replaceChildren(); return; }
+  if (!isAddress(wallet)) {
+    const inp = h('input', { class: 'addr', type: 'text', placeholder: '0x… wallet address', 'aria-label': 'wallet address', autocomplete: 'off', spellcheck: 'false' }), msg = h('span', { class: 'note' });
+    const go = () => { const v = inp.value.trim(); if (isAddress(v)) setWallet(v); else msg.textContent = 'That is not a wallet address (0x followed by 40 characters).'; };
+    inp.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+    bn.replaceChildren();
+    box.replaceChildren(h('section', { class: 'card', id: 'guard' }, h('div', { class: 'gh' }, h('h2', {}, 'Position guard — ' + GUARDS.map(G => G.market).join(' · '))),
+      h('p', { class: 'note' }, 'Watch a borrowing position on these lending markets: the health factor, the prices at which it reaches 1.00, how often one coin has traded that far, what a liquidation would take and what moves the boundary. Read-only — nothing is signed and no wallet is connected.'),
+      h('div', { class: 'row' }, inp, h('button', { onclick: go }, 'Watch'), msg),
+      h('p', { class: 'note muted' }, 'The address is kept in this browser only and is sent to the public RPC endpoints of those chains to read the position — not to PrecisionTimer, and it is never written to the repository. The panel works only while this page is open: it is not a background alarm.')));
+    return;
+  }
+  const banners = [], cards = GUARDS.map((_, k) => guardCard(k, banners));
+  bn.replaceChildren(...banners); box.replaceChildren(...cards);
 }
 function startGuard() {
-  if (!G) return; renderGuard(); loadGuard();
-  setInterval(() => { if (document.visibilityState === 'visible') loadGuard(); }, Math.max(20, G.refreshSeconds || 60) * 1e3);
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') loadGuard(); });
+  if (!GUARDS.length) return; renderGuards(); GUARDS.forEach((_, k) => loadGuard(k));
+  const every = Math.max(20, Math.min(...GUARDS.map(G => G.refreshSeconds || 60)));
+  setInterval(() => { if (document.visibilityState === 'visible') GUARDS.forEach((_, k) => loadGuard(k)); }, every * 1e3);
+  // staleness is a function of the clock, not of a reply arriving: re-judge the snapshot even when nothing answers
+  setInterval(() => { if (document.visibilityState === 'visible' && isAddress(wallet)) renderGuards(); }, 15e3);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { renderGuards(); GUARDS.forEach((_, k) => loadGuard(k)); } });
 }
 
 function render() {
-  renderHead(); renderBriefing(); renderGuard(); renderMarket(); renderMine(); renderDetail(); renderBoard(); renderEvents(); renderScore();
+  renderHead(); renderBriefing(); renderGuards(); renderMarket(); renderMine(); renderDetail(); renderBoard(); renderEvents(); renderScore();
   $('foot').textContent = `PrecisionTimer ${board.version} · decisions use closed daily candles only; live prices are for distance and display · data: ${board.source || 'Binance spot'} · not financial advice`;
 }
 startGuard();

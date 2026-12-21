@@ -73,17 +73,40 @@ export async function scoreDue(lines, lastClosed, closeOn, barsBetween) {
 }
 
 // Aggregate the ledger into the scorecard the page shows next to the backtest's expectations.
+//
+// Forward results are also kept apart BY VERSION (out.byVersion): every entry written by engine 16 or later carries
+// v = "engine|rules|model" — the engine version and the hashes of the rules and of the measured model that produced
+// it. A result belongs to the version that made the forecast, not to whichever one was running when it matured.
+// Entries from before the tag existed are grouped as "unknown": which engine and model produced them was not recorded,
+// and nothing is guessed. The top-level figures stay what they always were — everything, pooled — and say so.
+export const versionOf = line => (line && line.v) || 'unknown';
 export function scorecard(lines) {
+  const all = scoreSet(lines), byId = new Map(lines.filter(l => l.type !== 'score' && l.id).map(l => [l.id, l]));
+  const tagOfScore = sc => versionOf(byId.get(sc.ref));
+  const tags = [...new Set(lines.filter(l => l.type !== 'score' && l.type !== 'migration' && l.type !== 'correction').map(versionOf))];
+  all.byVersion = {};
+  for (const tag of tags) {
+    const sub = lines.filter(l => (l.type === 'score' ? tagOfScore(l) === tag : versionOf(l) === tag));
+    // the close that ends this version's last day comes from the next line, whoever wrote it: used as a price only
+    for (const type of ['market', 'signal']) { const mine = sub.filter(l => l.type === type).map(l => l.day).sort(), last = mine[mine.length - 1];
+      const next = last && lines.filter(l => l.type === type && l.day > last).sort((a, b) => (a.day < b.day ? -1 : 1))[0]; if (next) sub.push({ ...next, closeOnly: true }); }
+    const [engine, rules, model] = tag === 'unknown' ? [null, null, null] : tag.split('|');
+    all.byVersion[tag] = { engine, rules, model, ...scoreSet(sub) };
+  }
+  all.versions = tags;
+  return all;
+}
+function scoreSet(lines) {
   const entries = new Map(lines.filter(l => l.type !== 'score').map(l => [l.id, l]));
   const sc = lines.filter(l => l.type === 'score');
   const out = { firstDay: null, lastDay: null, daysLogged: 0, bands: {}, rank: {}, events: {}, gate: null, signal: null, recentEvents: [], pending: { bands: 0, events: 0 } };
-  const mk = lines.filter(l => l.type === 'market').sort((a, b) => (a.day < b.day ? -1 : 1));
-  if (mk.length) { out.firstDay = mk[0].day; out.lastDay = mk[mk.length - 1].day; out.daysLogged = mk.length; }
+  const mk = lines.filter(l => l.type === 'market').sort((a, b) => (a.day < b.day ? -1 : 1)), own = mk.filter(l => !l.closeOnly);
+  if (own.length) { out.firstDay = own[0].day; out.lastDay = own[own.length - 1].day; out.daysLogged = own.length; }
   for (const k of BAND_HORIZONS) {
     const b = sc.filter(s => s.kind === 'bands' && s.horizon === k);
     // `days` = distinct maturity dates. Forecasts made on neighbouring days for correlated coins are
     // not independent: treat days / k as the number of separate periods actually observed.
-    out.bands[k] = { n: b.length, days: new Set(b.map(s => s.day)).size, in80: frac(b, 'in80'), in50: frac(b, 'in50'), below05: frac(b, 'below05'), above95: frac(b, 'above95') };
+    out.bands[k] = { n: b.length, days: new Set(b.map(s => s.day)).size, in80: frac(b, 'in80'), in50: frac(b, 'in50'), below05: frac(b, 'below05'), above95: frac(b, 'above95'), ...coverageOf(b, entries, k) };
     const rk = sc.filter(s => s.kind === 'rank' && s.k === k && s.quintiles[4] !== null && s.quintiles[0] !== null);
     out.rank[k] = { n: rk.length, topExcess: avg(rk.map(s => s.quintiles[4] - s.universe)), bottomExcess: avg(rk.map(s => s.quintiles[0] - s.universe)), spread: avg(rk.map(s => s.quintiles[4] - s.quintiles[0])), universe: avg(rk.map(s => s.universe)) };
   }
@@ -99,7 +122,7 @@ export function scorecard(lines) {
   if (mk.length >= 2) {
     const g = { days: 0, onDays: 0, eth: { hold: 1, gated: 1 }, btc: { hold: 1, gated: 1 }, switches: 0 };
     for (let j = 0; j + 1 < mk.length; j++) {
-      const a = mk[j], b = mk[j + 1]; if (dayMs(b.day) - dayMs(a.day) !== DAY) continue;      // only consecutive days count
+      const a = mk[j], b = mk[j + 1]; if (a.closeOnly || dayMs(b.day) - dayMs(a.day) !== DAY) continue;      // only consecutive days count
       g.days++; const on = a.gate === 'ON'; if (on) g.onDays++; if (j > 0 && mk[j - 1].gate !== a.gate) g.switches++;
       for (const [key, f] of [['eth', 'eth'], ['btc', 'btc']]) { if (!(a[f] > 0) || !(b[f] > 0)) continue; const r = b[f] / a[f]; g[key].hold *= r; if (on) g[key].gated *= r; }
     }
@@ -111,7 +134,7 @@ export function scorecard(lines) {
   if (sg.length >= 2) {
     const acc = {};
     for (let j = 0; j + 1 < sg.length; j++) {
-      const a = sg[j], b = sg[j + 1]; if (dayMs(b.day) - dayMs(a.day) !== DAY) continue;
+      const a = sg[j], b = sg[j + 1]; if (a.closeOnly || dayMs(b.day) - dayMs(a.day) !== DAY) continue;
       const nb = new Map(b.coins.map(c => [c[0], c]));
       for (const [sym, x, action, close] of a.coins) { const c2 = nb.get(sym); if (!c2 || !(close > 0) || !(c2[3] > 0)) continue;
         const s = (acc[sym] = acc[sym] || { days: 0, hold: 1, signal: 1, changes: 0, last: null }); const r = c2[3] / close;
@@ -120,6 +143,35 @@ export function scorecard(lines) {
     out.signal = Object.fromEntries(Object.entries(acc).map(([k, s]) => [k, { days: s.days, holdPct: +((s.hold - 1) * 100).toFixed(2), signalPct: +((s.signal - 1) * 100).toFixed(2), changes: s.changes }]));
   }
   return out;
+}
+// What a set of matured range forecasts amounts to as a probability statement:
+//   coverage   for each quantile line, the share of closes that landed below it (nominal = the line's own number)
+//   width      average width of the 80% band, in % of the median
+//   downside   closes under the 10% line: how many, on how many separate days, and how far under
+//   samples    forecasts, separate maturity days, coins, and `periods` = days / horizon — forecasts made on neighbouring
+//              days, and for different coins on the same day, are not separate observations
+//   ci95       block bootstrap over maturity days (block = the horizon), so the interval respects that dependence
+//   insufficient   true while there are fewer than MIN_PERIODS separate periods: the figures are shown, and labelled
+export const MIN_PERIODS = 10;
+const QS = [['p05', 0.05], ['p10', 0.10], ['p25', 0.25], ['p50', 0.50], ['p75', 0.75], ['p90', 0.90], ['p95', 0.95]];
+function coverageOf(scores, entries, k) {
+  const rows = scores.map(s => ({ s, e: entries.get(s.ref) })).filter(x => x.e && x.e.q);
+  const days = [...new Set(scores.map(s => s.day))].sort(), periods = Math.floor(days.length / k);
+  const samples = { forecasts: scores.length, days: days.length, coins: new Set(scores.map(s => s.sym)).size, periods };
+  if (!rows.length) return { samples, insufficient: true, minPeriods: MIN_PERIODS };
+  const coverage = QS.map(([key, p]) => ({ nominal: p, observed: +(rows.filter(x => x.s.close < x.e.q[key]).length / rows.length).toFixed(3) }));
+  const width = +(rows.reduce((a, x) => a + (x.e.q.p90 - x.e.q.p10) / x.e.q.p50, 0) / rows.length * 100).toFixed(1);
+  const miss = rows.filter(x => x.s.close < x.e.q.p10).map(x => ({ day: x.s.day, pct: (x.s.close / x.e.q.p10 - 1) * 100 })).sort((a, b) => a.pct - b.pct);
+  const downside = { below10: +(miss.length / rows.length).toFixed(3), days: new Set(miss.map(m => m.day)).size, medianMissPct: miss.length ? +miss[Math.floor(miss.length / 2)].pct.toFixed(1) : null, worstMissPct: miss.length ? +miss[0].pct.toFixed(1) : null };
+  const ci = key => blockCI(days.map(d => { const a = scores.filter(s => s.day === d); return [a.filter(s => s[key]).length, a.length]; }), k);
+  return { coverage, width80Pct: width, downside, samples, ci95: { in80: ci('in80'), below05: ci('below05'), method: `block bootstrap over maturity days, block ${k} days` }, insufficient: periods < MIN_PERIODS, minPeriods: MIN_PERIODS };
+}
+// 95% interval of a share, resampling whole blocks of consecutive days (deterministic seed). → [lo, hi] or [null, null]
+function blockCI(byDay, block, reps = 400) {
+  const T = byDay.length; if (T < block * 2 || T < 4) return [null, null];
+  let seed = 12345; const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }, nb = Math.ceil(T / block), out = [];
+  for (let r = 0; r < reps; r++) { let s = 0, c = 0; for (let b = 0; b < nb; b++) { const a = Math.floor(rnd() * (T - block + 1)); for (let j = a; j < a + block; j++) { s += byDay[j][0]; c += byDay[j][1]; } } if (c) out.push(s / c); }
+  out.sort((a, b) => a - b); return out.length ? [+out[Math.floor(out.length * 0.025)].toFixed(3), +out[Math.floor(out.length * 0.975)].toFixed(3)] : [null, null];
 }
 const frac = (a, key) => (a.length ? +(a.filter(x => x[key]).length / a.length).toFixed(3) : null);
 const avg = a => (a.length ? +((a.reduce((x, y) => x + y, 0) / a.length) * 100).toFixed(3) : null);

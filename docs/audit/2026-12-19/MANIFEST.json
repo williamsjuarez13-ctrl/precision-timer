@@ -1,0 +1,208 @@
+{
+ "purpose": "Evidence frozen for the audit of 19 December 2026. The pt-data branch is mutable; these copies and hashes are not.",
+ "engine": {
+  "repo": "williamsjuarez13-ctrl/precision-timer",
+  "commit": "75d77f9a415da57370901094a57ecfe315bbc462",
+  "version": "14.0.0",
+  "note": "main as merged on 4 Dec 2026; no later commit existed on main when the audit started"
+ },
+ "publicRecords": {
+  "branch": "pt-data",
+  "commit": "375ce069ca7e52affab2486736197613ab336e6c",
+  "scanGeneratedAt": "2026-12-19T19:39:23.765Z",
+  "asOfClose": "2026-12-18",
+  "retrievedAt": "2026-12-19T20:32:28Z",
+  "files": {
+   "board.json": {
+    "bytes": 88054,
+    "sha256": "8458b728f6c5fc53a586443679ab675ca79fbe0a0f55a92831691de615a6d40a"
+   },
+   "ledger.jsonl": {
+    "bytes": 472572,
+    "sha256": "4816fefe76a234c93ff0250bc57db0cc4b4aaf65dae0f49cba496c7cd77a7ad6"
+   },
+   "scorecard.json": {
+    "bytes": 1769,
+    "sha256": "ab06047a0f0fc42a206d5eb6fe1938b6259d0d5c367ff432483d7b937bd53398"
+   },
+   "alerts.json": {
+    "bytes": 49936,
+    "sha256": "0ca7ee69446ce1c7bbf8a62e48ecf3563cd41465c27382ba8026362be060b7a5"
+   },
+   "state.json": {
+    "bytes": 1334,
+    "sha256": "05b15af83bb89bf555722bb32ab627cee67769453b1e14487c565eed08a083cd"
+   },
+   "test/fixtures/btc-daily-2026-12-18.json": {
+    "bars": 460,
+    "from": "2025-09-15",
+    "to": "2026-12-18",
+    "sha256": "0e298dd05c486c16b6cb753718f51f96770a3948e58d6bcc00bbdbcb7952f6e4"
+   },
+   "test/fixtures/eth-daily-2026-12-18.json": {
+    "bars": 460,
+    "from": "2025-09-15",
+    "to": "2026-12-18",
+    "sha256": "6c44011ed3743ed3d53833d7db3a038993caa9d213cfbd7ef4aff362ebb0dc6c"
+   }
+  }
+ },
+ "candles": {
+  "source": "data-api.binance.vision daily klines, every USDT pair listed",
+  "retrievedAt": "2026-12-19T20:36Z",
+  "closedThrough": "2026-12-18",
+  "symbols": 693,
+  "sha256OfSymbolHashes": "1128872aaa01798d39f0c50760159148c81b09359aeea2f6a5d9f9bb6374fe80",
+  "note": "kept with the audit workspace; BTC and ETH are committed as test fixtures"
+ },
+ "observed": {
+  "boardVersion": "14.0.0",
+  "gate": "OFF",
+  "members": 56,
+  "breadth50": 0.161,
+  "signals": {
+   "BTC": {
+    "action": "HOLD HALF",
+    "exposure": 0.5,
+    "since": "2026-12-09"
+   },
+   "ETH": {
+    "action": "HOLD HALF",
+    "exposure": 0.5,
+    "since": "2026-12-09"
+   },
+   "SOL": {
+    "action": "STAY OUT",
+    "exposure": 0,
+    "since": "2026-10-22"
+   },
+   "BNB": {
+    "action": "STAY OUT",
+    "exposure": 0,
+    "since": "2026-10-22"
+   },
+   "XRP": {
+    "action": "STAY OUT",
+    "exposure": 0,
+    "since": "2026-10-22"
+   },
+   "LINK": {
+    "action": "STAY OUT",
+    "exposure": 0,
+    "since": "2026-10-22"
+   },
+   "AVAX": {
+    "action": "STAY OUT",
+    "exposure": 0,
+    "since": "2026-10-22"
+   }
+  },
+  "scorecard": {
+   "gate": {
+    "days": 39,
+    "onDays": 0,
+    "eth": {
+     "hold": -29.01,
+     "gated": 0
+    },
+    "btc": {
+     "hold": -39.31,
+     "gated": 0
+    },
+    "switches": 0
+   },
+   "signal": {
+    "BTC": {
+     "days": 20,
+     "holdPct": -22.96,
+     "signalPct": -4.66,
+     "changes": 1
+    },
+    "ETH": {
+     "days": 20,
+     "holdPct": -7.99,
+     "signalPct": 0.33,
+     "changes": 1
+    }
+   },
+   "rank7": {
+    "n": 33,
+    "topExcess": 1.239,
+    "bottomExcess": 1.146,
+    "spread": 0.093,
+    "universe": -7.102
+   },
+   "bands7": {
+    "n": 495,
+    "days": 33,
+    "in80": 0.721,
+    "in50": 0.493,
+    "below05": 0.158,
+    "above95": 0
+   },
+   "bands30": {
+    "n": 150,
+    "days": 10,
+    "in80": 0.533,
+    "in50": 0.107,
+    "below05": 0.26,
+    "above95": 0
+   }
+  },
+  "alerts": {
+   "count": 39,
+   "withDeliveredField": 0
+  }
+ },
+ "added": {
+  "note": "Added during the audit. The frozen public records above were not touched.",
+  "files": {
+   "test/fixtures/btc-daily-1000-2026-12-18.json": {
+    "bytes": 80164,
+    "sha256": "55cfd695916f13dea16f492d8cc4a2e6294c884237bfcb9d54beea77ab79a70b"
+   },
+   "test/fixtures/eth-daily-1000-2026-12-18.json": {
+    "bytes": 75717,
+    "sha256": "21598c3867d37281df1f2d45a05e966953a7c2c554b446be5668b2310c61c6bb"
+   },
+   "docs/audit/2026-12-19/evidence/policy-paper-2026-11-28_2026-12-18.json": {
+    "bytes": 12439,
+    "sha256": "96bc2b8a4080730fa0f5bab0c648fea598daf0800c0808570a50ddf81423befa"
+   },
+   "docs/audit/2026-12-19/evidence/scan-cadence.json": {
+    "bytes": 3203,
+    "sha256": "ad5e2f264b85c19372756e86fc2d5cfd4d2d424485645262f66c43c1942476c1"
+   },
+   "docs/audit/2026-12-19/evidence/live-dry-run-2026-12-20.json": {
+    "bytes": 3126,
+    "sha256": "df03c8a83cf7086cd38f87bf3aa44352688783472e21da38c12fb8e7a03ca988"
+   }
+  },
+  "fixtures": "1,000 real daily candles each of BTC and ETH through the 18 Dec 2026 close (data-api.binance.vision); the 460-candle fixtures frozen in stage 0 are their tail, value for value."
+ },
+ "model": {
+  "before": {
+   "engineVersion": "14.0.0",
+   "generatedAt": "2026-11-25",
+   "fittedThrough": "2026-11-24",
+   "tables": "bucketed (chosen on the test period)"
+  },
+  "after": {
+   "builtAt": "2026-12-19T21:57:50.811Z",
+   "dataThrough": "2026-12-18",
+   "engineVersion": "16.0.0",
+   "engineCommit": "88f721463d5a0dfd9a7fb12a5e5d8e16e6e6e638",
+   "configHash": "99a5c808185937e2d9f634699d5ace041e512894c12ddc84ab9144d2ff05c090",
+   "inputHash": "cb2aa93573ad1b4060c7c1becef8c69789a828c222fec950a31624992b6a1958",
+   "inputSeries": 691,
+   "universeHash": "426413a42d6936390a9d255829acfcecf68bb51c9e992bd4a9f0ff6da1994d41",
+   "calibration": {
+    "start": "2018-01-01",
+    "validationFrom": "2023-01-01",
+    "split": "2024-01-01",
+    "purgeDays": 30
+   },
+   "modelHash": "2e52e3e33f9a2fde9f13c265de2b98feecb1c63513902ce33e9e16945fb45653"
+  }
+ }
+}

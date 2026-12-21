@@ -26,6 +26,10 @@ export function makeMarket({ coins = 40, days = 700, endT = Date.UTC(2026, 10, 9
 export const seriesFrom = (market, cut = Infinity, last = Infinity) =>
   [...market].map(([sym, bars]) => buildSeries(sym, bars.filter(b => b[0] <= cut).slice(-last)));
 
+// The synthetic market is a few hundred days long: tests that run the real config over it switch off the minimum depth
+// for 200-day-EMA facts (test/depth.test.js tests that rule on real 1,000-candle histories).
+export const shallowOk = cfg => ({ ...cfg, regime: { ...cfg.regime, minBars200: 0 }, signal: { ...cfg.signal, capitulation: { ...cfg.signal.capitulation, minBars200: 0 } } });
+
 // A data client over the synthetic market that only reveals candles closed before `now`.
 export function fakeClient(market, { failing = new Set() } = {}) {
   return {

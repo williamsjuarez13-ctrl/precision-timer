@@ -7,7 +7,12 @@
 // close, freeze today's forecasts into the ledger → score every forecast that has matured → work out
 // which alerts are due → write board.json / scorecard.json / alerts.json / state.json / ledger.jsonl.
 // Telegram is optional (TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID); without it alerts still land in
-// alerts.json and show on the page.
+// alerts.json and show on the page — marked "page only", and the page says no channel is configured.
+//
+// Alerts go through the OUTBOX (engine/outbox.js): each one is written to outbox.json when it is decided, before
+// anything else is written and before anything is sent; every attempt is recorded before and after. With --no-deliver
+// the scan only decides and writes (the Action then pushes the data branch and runs scripts/deliver.js, so that an
+// alert never goes out before the record it refers to is public). Without it, delivery happens here, last.
 //
 // Failure is loud by design: incomplete data, a stale candle or any exception exits non-zero (the
 // Action run goes red), sends a Telegram message if configured, and leaves the previous board in
@@ -19,6 +24,12 @@ import { DAY, buildSeries, splitSegments } from '../engine/series.js';
 import { indexAt } from '../engine/board.js';
 import { fetchBoard } from '../engine/live.js';
 import { entriesFor, scoreDue, scorecard } from '../engine/ledger.js';
+import { adoptBook, advanceBook, applyIssued, nextFor } from '../engine/issued.js';
+import { emptyOutbox, enqueue, recover, deliver, health, feedOf, markPublished } from '../engine/outbox.js';
+import { sha, versionsOf, versionTag } from './provenance.js';
+import { PAPER_SCHEMA, PAPER_DEFAULTS, openSet, orderSet, fillSet, markSet, summarySet, noticeTime } from '../engine/paper.js';
+import { paperVerdict } from '../engine/verdict.js';
+export { versionsOf } from './provenance.js';
 import { DETECTORS } from '../engine/detectors.js';
 import { makeClient } from '../engine/data.js';
 
@@ -31,7 +42,40 @@ export function fmtPrice(p) {
   return a >= 1000 ? p.toLocaleString('en-US', { maximumFractionDigits: 0 }) : a >= 100 ? p.toFixed(1) : a >= 1 ? p.toFixed(2) : a >= 0.01 ? p.toFixed(4) : p.toPrecision(3);
 }
 const readJson = (f, dflt) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return dflt; } };
+// A file is replaced whole or not at all: written beside itself, then renamed over the old one.
+export const writeAtomic = (f, text) => { const tmp = `${f}.tmp-${process.pid}`; fs.writeFileSync(tmp, text); fs.renameSync(tmp, f); };
+// alerts.json = what the page lists: records from before the outbox existed (kept exactly as they were published —
+// they say nothing about delivery, and nothing is added to them) followed by the outbox's own feed.
+export function writeDelivery(dataDir, box, now, channel) {
+  const F = n => path.join(dataDir, n), ids = new Set(box.records.map(r => r.id));
+  const legacy = readJson(F('alerts.json'), []).filter(a => !('state' in a) && !ids.has(a.id));
+  writeAtomic(F('alerts.json'), JSON.stringify(legacy.concat(feedOf(box)).slice(-200)));
+  const h = health(box, now, { channel }); writeAtomic(F('delivery.json'), JSON.stringify(h)); return h;
+}
+// Send what is due, persisting the outbox around every provider call.
+export async function deliverOutbox({ dataDir, notify, now = () => Date.now(), publishedAt = null, log = () => {} }) {
+  const f = path.join(dataDir, 'outbox.json'), box = readJson(f, null) || emptyOutbox(), persist = () => writeAtomic(f, JSON.stringify(box));
+  const channel = notify ? 'telegram' : 'none';
+  recover(box, now()); if (publishedAt) markPublished(box, publishedAt); persist();
+  const results = notify ? await deliver(box, { send: notify, persist, now, log }) : [];
+  return { results, health: writeDelivery(dataDir, box, now(), channel) };
+}
 const readLines = f => { try { return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)); } catch { return []; } };
+// Hash of the closed candles behind a decision — per symbol, then one over the list — up to and including `day`.
+// The window is the last HASH_BARS candles: every data path returns at least that many (the direct fetch 1,000 for BTC
+// and ETH and 420 for the rest, the proxy at most 500), so the same candles hash the same whichever path delivered
+// them. `depth` (how many candles each series actually had) is recorded beside the hash, not in it: a 200-day average
+// started from 500 candles and one started from 1,000 differ by a hair, and the record should show which it was.
+export const HASH_BARS = 365;
+export function inputHashes(seriesList, syms, day) {
+  const t = Date.parse(day + 'T00:00:00Z'), per = {}, depth = {};
+  for (const sym of [...new Set(syms)].sort()) { const S = seriesList.find(x => x && x.sym === sym); if (!S) { per[sym] = null; continue; }
+    const rows = []; let n = 0; for (let i = 0; i < S.n && S.t[i] <= t; i++) { rows.push([S.t[i], S.o[i], S.h[i], S.l[i], S.c[i]]); n++; } per[sym] = sha(rows.slice(-HASH_BARS)).slice(0, 16); depth[sym] = n; }
+  return { per, depth, all: sha(per) };
+}
+// The ledger line for one issued close: target, word, close, and the tranche it rests on, per coin.
+const signalEntry = (day, book, extra = {}) => ({ type: 'signal', id: `signal|${day}`, day, issued: true, gate: book.gate.on === null ? null : book.gate.on ? 'ON' : 'OFF',
+  coins: Object.entries(book.coins).map(([sym, c]) => [sym, c.exposure, c.action, c.close, c.mode, c.cap ? c.cap.since : null, c.cap ? c.cap.entry : null, c.cap ? c.cap.stop : null]), ...extra });
 
 /* ───────── alert texts: every number in them comes from the board or from model.js ───────── */
 function gateText(board, model) {
@@ -91,12 +135,22 @@ function heartbeatText(board, card, model, state) {
 }
 
 /* ───────── the run ───────── */
-export async function runScan({ client, now = Date.now(), dataDir, config, model, notify = null, log = () => {}, fallbackBoard = null }) {
+// deliverNow: false = decide and write only (scripts/deliver.js sends afterwards). channel: 'telegram' | 'none' — given
+// explicitly when notify is not passed but a channel exists (the --no-deliver run of the Action).
+export async function runScan({ client, now: nowArg, dataDir, config, model, notify = null, log = () => {}, fallbackBoard = null, deliverNow = true, channel = notify ? 'telegram' : 'none', clock = null }) {
+  // `now` is the moment this run decides at. Delivery is stamped by the clock as it happens: the real one, unless the
+  // caller fixed the time (tests, replays), in which case the fixed time is used throughout.
+  const now = nowArg ?? Date.now(), tick = clock || (nowArg === undefined ? () => Date.now() : () => now);
   // 1–3. candles → board (engine/live.js; the on-demand endpoint runs the very same function).
   // If this host cannot reach the exchange at all, take the board from the deployed endpoint instead
   // (same engine, same model) and fetch only the few candle series that scoring needs, via the proxy.
-  let board, seriesList, live, failed, must;
-  try { ({ board, seriesList, live, failed, must } = await fetchBoard({ client, now, config, model })); }
+  fs.mkdirSync(dataDir, { recursive: true });
+  const F = n => path.join(dataDir, n);
+  // the issued book and the candidate set frozen for the close it last decided (engine/issued.js)
+  const prior = readJson(F('issued.json'), null);
+  const freeze = prior && prior.decision ? { day: prior.decision.day, candidates: prior.decision.candidates } : null;
+  let board, seriesList, live, failed, must, candidates = null, frozen = false;
+  try { ({ board, seriesList, live, failed, must, candidates, frozen } = await fetchBoard({ client, now, config, model, freeze })); }
   catch (e) {
     if (!fallbackBoard) throw e;
     log(`direct fetch failed (${e.message}) — using the deployed board endpoint`);
@@ -108,13 +162,62 @@ export async function runScan({ client, now = Date.now(), dataDir, config, model
     must = new Set(['BTC', 'ETH', ...(config.holdings || []), ...(config.track || []), ...(config.watch || []).map(w => w.sym)]);
   }
 
-  // 4. ledger: freeze today's forecasts once, then score whatever has matured
-  fs.mkdirSync(dataDir, { recursive: true });
-  const F = n => path.join(dataDir, n);
+  // 4. ledger so far
   const state = readJson(F('state.json'), { runs: 0, sent: [], tiers: {}, touchAlerted: {}, lastPrice: {} });
   const lines = readLines(F('ledger.jsonl')), have = new Set(lines.map(l => l.id).filter(Boolean)), append = [];
+  const nowIso = new Date(now).toISOString(), V = versionsOf(config, model), vTag = versionTag(V);
+  const tOf = d => Date.parse(d + 'T00:00:00Z');
+
+  // 4a. THE ISSUED BOOK — what was published at each close, carried forward one close at a time. The board built above
+  // is a replay under today's rules; from here on its signals and gate are replaced by what is (or was) issued.
+  const C = config.signal.capitulation, R = config.regime, briefed = Object.keys(board.signals || {});
+  const longer = new Map(), seriesLong = async sym => {
+    let S = seriesList.find(x => x.sym === sym); if (S) return S; if (longer.has(sym)) return longer.get(sym);
+    try { const { bars } = await client.daily(sym, sym === 'BTC' || sym === 'ETH' ? 1000 : 420, now); const segs = splitSegments(bars.filter(b => b[4] > 0 && b[1] > 0)); S = buildSeries(sym, segs[segs.length - 1]); } catch { S = null; }
+    longer.set(sym, S); return S; };
+  const coins = {}; for (const sym of briefed) coins[sym] = await seriesLong(sym);
+  const btcS = await seriesLong('BTC'), direct = seriesList.length > 0;
+  let book = prior && prior.book ? prior.book : null;
+  if (!book) {   // MIGRATION: adopt what was last published, once, and write down that it was adopted
+    const boot = adoptBook({ lines, lastBoard: readJson(F('board.json'), null), board, coins, btc: btcS, C, R, meta: V, at: nowIso });
+    book = boot.book; if (!have.has(boot.entry.id)) { append.push({ ...boot.entry, v: vTag }); have.add(boot.entry.id); }
+  }
+  const universe = (board.rows || []).map(r => r.sym), universeHash = sha([...universe].sort()).slice(0, 16);
+  const ih = inputHashes(direct ? seriesList : Object.values(coins).filter(Boolean), direct ? [...universe, ...briefed, 'BTC'] : [...briefed, 'BTC'], board.asOf);
+  const basis = direct ? 'candles' : 'board endpoint (only the briefed coins\' candles were fetched here)';
+  const adv = advanceBook(book, { board, coins, btc: btcS, C, R, metaFor: (d, late) => ({ ...V, issuedAt: nowIso, decisionClose: new Date(tOf(d) + DAY).toISOString(), late,
+    basis: late ? 'issued late, from the candles available now' : basis, universeHash: late ? null : universeHash, inputHash: late ? null : ih.all }) });
+  const lateChanges = [], bookNotes = [], gateFlips = [];
+  for (const st of adv.steps) {
+    bookNotes.push(...st.events.map(e => e.text));
+    if (st.gateTo !== null && st.gateFrom !== null && st.gateTo !== st.gateFrom) gateFlips.push(st);
+    if (!st.late) continue;
+    // a close no scan issued in time: logged now, in order, and marked late (its forecasts cannot be frozen after the fact)
+    const lateBook = { gate: { on: st.gateTo }, coins: st.coins };
+    const e = signalEntry(st.day, lateBook, { late: true, at: nowIso, v: vTag, ...(st.events.length ? { notes: st.events.map(x => x.text) } : {}) });
+    if (!have.has(e.id)) { append.push(e); have.add(e.id); } if (st.changes.length) lateChanges.push({ day: st.day, changes: st.changes });
+  }
+  book = adv.book;
+  // the candidate set and the candles this close was decided on: recorded once; a later difference is a CORRECTION
+  // event, written down — the issued decision stands, and the next close is applied to it as issued
+  let decision = prior && prior.decision && prior.decision.day === board.asOf ? prior.decision : null; const corrections = (prior && prior.corrections) || [];
+  if (!decision) decision = { day: board.asOf, candidates: candidates || universe, universe, universeHash, inputHash: ih.all, per: ih.per, depth: { BTC: ih.depth.BTC ?? null, ETH: ih.depth.ETH ?? null }, basis, firstPublishedAt: nowIso, missing: board.market.missing || 0 };
+  else if (decision.basis === basis && decision.inputHash !== ih.all) {
+    const changed = Object.keys({ ...decision.per, ...ih.per }).filter(k => (decision.per || {})[k] !== ih.per[k]), id = `correction|${board.asOf}|${ih.all.slice(0, 12)}`;
+    if (!have.has(id)) { append.push({ type: 'correction', id, day: board.asOf, at: nowIso, was: decision.inputHash, now: ih.all, symbols: changed, v: vTag,
+      text: `the candles behind the ${board.asOf} decision changed after it was issued (${changed.slice(0, 8).join(', ')}${changed.length > 8 ? '…' : ''}); the issued decision stands` }); have.add(id); corrections.push({ id, day: board.asOf, at: nowIso, symbols: changed }); }
+  }
+  const pubHist = {}; for (const l of lines.concat(append)) if (l.type === 'signal') for (const c of l.coins) (pubHist[c[0]] = pubHist[c[0]] || []).push([l.day, c[1]]);
+  for (const [sym, c] of Object.entries(book.coins)) (pubHist[sym] = pubHist[sym] || []).push([book.day, c.exposure]);
+  for (const k of Object.keys(pubHist)) pubHist[k].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+  applyIssued(board, book, { nextOf: nextFor(board, coins, C, R), history: pubHist });
+  if (board.issued) Object.assign(board.issued, { universeHash: decision.universeHash, inputHash: decision.inputHash, firstPublishedAt: decision.firstPublishedAt, frozenUniverse: frozen, corrections: corrections.filter(c => c.day === board.asOf).length, notes: bookNotes });
+
+  // 4b. freeze today's forecasts once (each line carries the versions that produced it), then score whatever has matured
   const newDay = !state.lastLedgerDay || board.asOf > state.lastLedgerDay;
-  if (newDay) for (const e of entriesFor(board, model)) if (!have.has(e.id)) append.push(e);
+  if (newDay) for (const e of entriesFor(board, model)) { if (have.has(e.id)) continue;
+    const x = e.type === 'signal' ? signalEntry(board.asOf, book, { late: false, universeHash: decision.universeHash, inputHash: decision.inputHash, ...(bookNotes.length ? { notes: bookNotes } : {}) }) : e;
+    append.push({ ...x, v: vTag, at: nowIso }); have.add(e.id); }
   const extra = new Map(), seriesOf = async sym => {
     let S = seriesList.find(x => x.sym === sym) || extra.get(sym);
     if (S === undefined) { try { const { bars } = await client.daily(sym, 120, now); const segs = splitSegments(bars); S = buildSeries(sym, segs[segs.length - 1]); } catch { S = null; } extra.set(sym, S); }
@@ -129,17 +232,26 @@ export async function runScan({ client, now = Date.now(), dataDir, config, model
   // 5. alerts
   state.runs = (state.runs || 0) + 1;
   const A = config.alerts || {}, alerts = [], rows = new Map([...board.rows, ...(board.extra || [])].map(r => [r.sym, r]));
-  const push = (id, kind, title, text) => { if (!state.sent.includes(id)) { alerts.push({ id, at: new Date(now).toISOString(), kind, title, text }); state.sent.push(id); } };
+  // The outbox: an alert is ON RECORD from here, under a stable id, before anything else is written or sent. state.sent
+  // is the list the scan kept before the outbox existed: its ids are honoured (never sent again) and it is no longer
+  // added to.
+  const boxFile = F('outbox.json'), box = readJson(boxFile, null) || emptyOutbox(), legacySent = new Set(state.sent || []);
+  recover(box, now);
+  const closeIso = board.asOfCloseTime, closeOf = d => new Date(tOf(d) + DAY).toISOString();
+  const push = (id, kind, title, text, decisionClose = null) => { if (legacySent.has(id)) return; const rec = enqueue(box, { id, kind, title, text, decisionClose }, now, { channel }); if (rec) alerts.push(rec); };
   if (newDay) {
-    if (A.gateFlip && state.gate && state.gate !== board.market.gate) push(`gate|${board.asOf}`, 'gate', `Exposure gate ${board.market.gate}`, gateText(board, model));
+    if (A.gateFlip) for (const g of gateFlips) push(`gate|${g.day}`, 'gate', `Exposure gate ${g.gateTo ? 'ON' : 'OFF'}${g.late ? ' (issued late)' : ''}`,
+      g.late ? `EXPOSURE GATE ${g.gateTo ? 'ON' : 'OFF'} at the ${g.day} close — issued late, at ${nowIso.slice(0, 16).replace('T', ' ')} UTC: no scan had issued that close.` : gateText(board, model), closeOf(g.day));
     // heads-up on the first ON reading that still has to be confirmed (BTC under its 200-day EMA)
-    else if (A.gateFlip && board.market.confirm && board.market.confirm.waiting && board.market.confirm.have === 1) push(`pending|${board.asOf}`, 'gate', 'Gate reading ON — not confirmed yet',
-      [`The market trend reached ${board.market.trend}/3 at the ${board.asOf} close, but BTC is under its 200-day EMA, so the gate needs ${board.market.confirm.need} such closes in a row before it turns ON. This was close 1.`, '', 'No change to any signal yet.'].join('\n'));
+    if (A.gateFlip && !gateFlips.some(g => g.day === board.asOf) && board.market.confirm && board.market.confirm.waiting && board.market.confirm.have === 1) push(`pending|${board.asOf}`, 'gate', 'Gate reading ON — not confirmed yet',
+      [`The market trend reached ${board.market.trend}/3 at the ${board.asOf} close, but BTC is under its 200-day EMA, so the gate needs ${board.market.confirm.need} such closes in a row before it turns ON. This was close 1.`, '', 'No change to any signal yet.'].join('\n'), closeIso);
     const changed = Object.entries(board.signals || {}).filter(([, s]) => s.changedToday);
     if (A.signalChange && changed.length) push(`signal|${board.asOf}`, 'signal', `${changed.map(([sym, s]) => `${sym} ${s.action}`).join(', ')}`,
-      [`SIGNAL CHANGE at the ${board.asOf} close`, ...briefingLines(board).filter(l => l.startsWith('▶')).map(l => l.slice(2)), '', `Market trend ${board.market.trend}/3, gate ${board.market.gate}.`].join('\n'));
+      [`SIGNAL CHANGE at the ${board.asOf} close`, ...briefingLines(board).filter(l => l.startsWith('▶')).map(l => l.slice(2)), '', `Market trend ${board.market.trend}/3, gate ${board.market.gate}.`].join('\n'), closeIso);
+    for (const lc of lateChanges) push(`signal|${lc.day}`, 'signal', `${lc.changes.map(c => `${c.sym} ${c.action}`).join(', ')} (issued late)`,
+      [`SIGNAL CHANGE at the ${lc.day} close — issued late, at ${nowIso.slice(0, 16).replace('T', ' ')} UTC: no scan had issued that close.`, ...lc.changes.map(c => `${c.sym}: ${c.action} — ${Math.round(c.from * 100)}% → ${Math.round(c.to * 100)}%`)].join('\n'), closeOf(lc.day));
     const evs = board.events.filter(e => (A.events?.[e.event] || []).includes(e.tier));
-    if (evs.length) push(`events|${board.asOf}`, 'event', `${evs.length} event${evs.length > 1 ? 's' : ''}: ${evs.slice(0, 4).map(e => e.sym).join(', ')}${evs.length > 4 ? '…' : ''}`, eventsDigest(evs, board, model));
+    if (evs.length) push(`events|${board.asOf}`, 'event', `${evs.length} event${evs.length > 1 ? 's' : ''}: ${evs.slice(0, 4).map(e => e.sym).join(', ')}${evs.length > 4 ? '…' : ''}`, eventsDigest(evs, board, model), closeIso);
     // a holding's tier change is only reported once it has held for two closes (ranks near a boundary flap)
     state.tierPending = state.tierPending || {};
     for (const s of board.holdings) { const r = rows.get(s); if (!r) continue; const was = state.tiers[s];
@@ -149,8 +261,8 @@ export async function runScan({ client, now = Date.now(), dataDir, config, model
       if (state.tierPending[s].days < 2) continue;
       delete state.tierPending[s]; state.tiers[s] = r.tier;
       if (A.holdingsTier) { const q = model.rank.horizons[30].test.quintileExcess;
-        push(`tier|${board.asOf}|${s}`, 'tier', `${s}: ${was} → ${r.tier}`, `${s} moved from ${was} to ${r.tier} (rank #${r.rank}/${board.rows.length}) and held there for two closes.\nSince ${model.split}, 30 days later the best fifth of the rank averaged ${sg(q[4])} vs the market and the worst fifth ${sg(q[0])}.`); } }
-    state.gate = board.market.gate;
+        push(`tier|${board.asOf}|${s}`, 'tier', `${s}: ${was} → ${r.tier}`, `${s} moved from ${was} to ${r.tier} (rank #${r.rank}/${board.rows.length}) and held there for two closes.\nSince ${model.split}, 30 days later the best fifth of the rank averaged ${sg(q[4])} vs the market and the worst fifth ${sg(q[0])}.`, closeIso); } }
+    state.gate = board.market.gate;   // kept for older readers; the gate itself lives in issued.json
     state.lastLedgerDay = board.asOf;
   }
   for (const lv of board.levels.filter(l => l.kind === 'watch')) {
@@ -166,29 +278,64 @@ export async function runScan({ client, now = Date.now(), dataDir, config, model
   for (const s of must) { const p = rows.get(s)?.price ?? live[s]; if (p > 0) state.lastPrice[s] = p; }
   const today = isoDay(now), hour = new Date(now).getUTCHours();
   if (A.heartbeatHourUTC !== undefined && hour >= A.heartbeatHourUTC && state.lastHeartbeatDay !== today) { state.lastHeartbeatDay = today; push(`heartbeat|${today}`, 'heartbeat', 'Daily summary', heartbeatText(board, card, model, state)); }
-  state.sent = state.sent.slice(-600); state.lastRunAt = new Date(now).toISOString(); state.lastError = null;
+  state.sent = (state.sent || []).slice(-600); state.lastRunAt = new Date(now).toISOString(); state.lastError = null;
 
-  // 6. deliver, then write (state last, so a crash before this point re-sends rather than loses)
-  let delivered = 0;
-  if (notify) for (const a of alerts) { try { await notify(a.text); a.delivered = true; delivered++; } catch (e) { a.delivered = false; a.deliveryError = e.message; log('telegram failed: ' + e.message); } }
-  const feed = readJson(F('alerts.json'), []).concat(alerts).slice(-200);
+  // 5b. the paper account (engine/paper.js). In time order: the closes issued by this run are marked with what was
+  // held at each of them; then orders from EARLIER runs are filled at the price this run observes, if their alert
+  // has been delivered long enough ago; then this run's own changes become orders — they cannot fill before a later
+  // run, because nobody has been told yet.
+  const PP = { ...PAPER_DEFAULTS, ...(config.paper || {}) }, paper = readJson(F('paper.json'), null) || { schema: PAPER_SCHEMA, coins: {} }; let paperFills = 0;
+  paper.policy = { start: PP.start, feeRate: PP.feeRate, slippage: PP.slippage, latencySeconds: PP.latencySeconds, half: PP.half };
+  for (const sym of (config.paper && config.paper.coins) || []) {
+    if (!book.coins[sym]) continue;
+    const mine = adv.steps.filter(st => st.coins[sym] && st.coins[sym].close > 0); let set = paper.coins[sym];
+    if (!set && mine.length) set = paper.coins[sym] = openSet({ sym, day: mine[0].day, start: PP.start });
+    if (!set) continue;
+    for (const st of mine) markSet(set, { day: st.day, close: st.coins[sym].close }, PP);
+    const price = rows.get(sym)?.price ?? live[sym];
+    paperFills += fillSet(set, { price, at: now, notBefore: o => noticeTime(o, box.records) + PP.latencySeconds * 1000 }, PP).length;
+    for (const st of mine) orderSet(set, { day: st.day, exposure: st.coins[sym].exposure, gateOn: st.gateTo, decisionClose: closeOf(st.day), decidedAt: nowIso, refClose: st.coins[sym].close,
+      alertOf: n => (n === 'signal' && box.records.some(r => r.id === `signal|${st.day}`) ? `signal|${st.day}` : n === 'gate' && box.records.some(r => r.id === `gate|${st.day}`) ? `gate|${st.day}` : null) });
+  }
+  // …and what may be concluded from them so far: signal against buy-and-hold, and against the gate alone (engine/verdict.js)
+  card.paper = Object.fromEntries(Object.entries(paper.coins).map(([sym, set]) => [sym, { ...summarySet(set, PP),
+    verdict: { vsHold: paperVerdict(set.accounts.signal.marks, set.accounts.hold.marks), vsGate: paperVerdict(set.accounts.signal.marks, set.accounts.gate.marks) } }])); card.paperPolicy = paper.policy;
+
+  // 6. write, then deliver. Order matters:
+  //   outbox first — an alert that was decided is on record before the state that would stop it being decided again
+  //   (the book, the ledger). A run that dies after this line re-decides the same close and enqueues the same ids:
+  //   no duplicate, no loss;
+  //   then the ledger, the board, the book and the rest, each file replaced whole;
+  //   delivery last (or left to scripts/deliver.js), recording each attempt before and after the provider is called.
+  writeAtomic(boxFile, JSON.stringify(box));
   if (append.length) fs.appendFileSync(F('ledger.jsonl'), append.map(l => JSON.stringify(l)).join('\n') + '\n');
-  fs.writeFileSync(F('board.json'), JSON.stringify(board));
-  fs.writeFileSync(F('scorecard.json'), JSON.stringify({ updatedAt: new Date(now).toISOString(), modelFittedThrough: model.fittedThrough, ...card }));
-  fs.writeFileSync(F('alerts.json'), JSON.stringify(feed));
-  fs.writeFileSync(F('state.json'), JSON.stringify(state));
-  fs.writeFileSync(F('vercel.json'), JSON.stringify({ git: { deploymentEnabled: false } }));     // this branch is data, not a site
-  fs.writeFileSync(F('README.md'), `PrecisionTimer data branch — written by the hourly scan (scripts/scan.js). Do not edit by hand.\n\n- board.json — latest board\n- ledger.jsonl — every frozen forecast and its score (append-only)\n- scorecard.json — the ledger, aggregated\n- alerts.json — last 200 alerts\n- state.json — scan bookkeeping\n`);
-  return { asOf: board.asOf, members: board.rows.length, gate: board.market.gate, trend: board.market.trend, newDay, ledgerAdded: append.length - scores.length, scored: scores.length, alerts: alerts.length, delivered, failed: failed.length, source: client.source };
+  writeAtomic(F('board.json'), JSON.stringify(board));
+  writeAtomic(F('issued.json'), JSON.stringify({ schema: 1, book, decision, corrections: corrections.slice(-50) }));
+  writeAtomic(F('scorecard.json'), JSON.stringify({ updatedAt: new Date(now).toISOString(), modelFittedThrough: model.fittedThrough, ...card }));
+  writeAtomic(F('paper.json'), JSON.stringify(paper));
+  writeAtomic(F('state.json'), JSON.stringify(state));
+  writeAtomic(F('vercel.json'), JSON.stringify({ git: { deploymentEnabled: false } }));     // this branch is data, not a site
+  writeAtomic(F('README.md'), `PrecisionTimer data branch — written by the hourly scan (scripts/scan.js). Do not edit by hand.\n\n- board.json — latest board (its signals and gate are the issued ones; board.replay is what today's rules replayed)\n- issued.json — the issued book: the last close decided, the gate, each coin's target and tranche, and the candidate set and input hash of that decision\n- ledger.jsonl — every frozen forecast and its score (append-only)\n- scorecard.json — the ledger, aggregated\n- outbox.json — every alert decided, with each delivery attempt and its outcome\n- paper.json — the paper accounts: cash, units, every order and fill (engine/paper.js)\n- alerts.json — last 200 alerts as the page lists them (state of delivery included)\n- delivery.json — delivery health\n- state.json — scan bookkeeping\n`);
+  let dh = writeDelivery(dataDir, box, now, channel), delivered = 0;
+  if (deliverNow && notify) { const out = await deliverOutbox({ dataDir, notify, now: tick, log }); dh = out.health; delivered = out.results.filter(x => x.outcome === 'accepted').length; }
+  return { asOf: board.asOf, members: board.rows.length, gate: board.market.gate, trend: board.market.trend, newDay, ledgerAdded: append.length - scores.length, scored: scores.length, alerts: alerts.length, delivered, delivery: dh.status, waiting: dh.waiting, failed: failed.length, source: client.source, issued: book.day, issuedLate: adv.steps.filter(st => st.late).length, frozenUniverse: frozen, paperFills };
 }
 
-export function telegramNotifier(token, chatId) {
+// One provider call per message part (engine/outbox.js splits long texts and resumes after the last confirmed part).
+// Resolves only when Telegram CONFIRMED the message ({ ok: true, result.message_id }). Throws otherwise; .definite is
+// true when Telegram answered with a refusal (4xx: nothing was delivered), and absent when the outcome is unknown
+// (timeout, connection lost, 5xx) — the message may or may not have gone out.
+export function telegramNotifier(token, chatId, { fetchImpl = fetch, timeoutMs = 15000 } = {}) {
   return async text => {
-    for (let i = 0; i < text.length; i += 3900) {
-      const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, { method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ chat_id: chatId, text: text.slice(i, i + 3900), disable_web_page_preview: true }) });
-      if (!res.ok) throw new Error(`Telegram HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
-    }
+    let res;
+    try { res = await fetchImpl(`https://api.telegram.org/bot${token}/sendMessage`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }), signal: AbortSignal.timeout(timeoutMs) }); }
+    catch (e) { throw new Error(`Telegram: no answer (${e && e.name === 'TimeoutError' ? 'timed out after ' + timeoutMs / 1000 + ' s' : (e && e.message) || e})`); }
+    let body = null; try { body = await res.json(); } catch { body = null; }
+    if (res.ok && body && body.ok === true) return { providerId: body.result && body.result.message_id };
+    const err = new Error(`Telegram HTTP ${res.status}${body && body.description ? ': ' + String(body.description).slice(0, 160) : ''}`);
+    if (res.status >= 400 && res.status < 500) err.definite = true;
+    throw err;
   };
 }
 
@@ -198,16 +345,19 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const argv = process.argv.slice(2), opt = n => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : null; };
   const dataDir = path.resolve(opt('--data-dir') || path.join(ROOT, 'data'));
   const { TELEGRAM_BOT_TOKEN: tok, TELEGRAM_CHAT_ID: chat } = process.env;
-  const notify = tok && chat ? telegramNotifier(tok, chat) : null;
+  const notify = tok && chat ? telegramNotifier(tok, chat) : null, deliverNow = !argv.includes('--no-deliver'), channel = notify ? 'telegram' : 'none';
   try {
     const [{ default: config }, { default: model }] = await Promise.all([import('../pt.config.js'), import('../model/model.js')]);
     const fallbackBoard = config.data.boardEndpoint ? async () => { const r = await fetch(config.data.boardEndpoint); if (!r.ok) throw new Error('board endpoint HTTP ' + r.status); return r.json(); } : null;
-    const out = await runScan({ client: makeClient(config.data), dataDir, config, model, notify, fallbackBoard, log: m => console.error(m) });
-    console.log(JSON.stringify({ ok: true, telegram: !!notify, ...out }));
+    const out = await runScan({ client: makeClient(config.data), dataDir, config, model, notify, fallbackBoard, deliverNow, channel, log: m => console.error(m) });
+    console.log(JSON.stringify({ ok: true, telegram: !!notify, deliverNow, ...out }));
   } catch (e) {
     console.error('SCAN FAILED:', e.stack || e.message);
-    try { fs.mkdirSync(dataDir, { recursive: true }); const f = path.join(dataDir, 'state.json'), st = readJson(f, {}); st.lastError = { at: new Date().toISOString(), message: e.message }; fs.writeFileSync(f, JSON.stringify(st)); } catch { /* nothing more we can do */ }
-    if (notify) { try { await notify(`PrecisionTimer scan FAILED: ${e.message}\nThe board is not updating until this is fixed (GitHub → Actions → PrecisionTimer scan).`); } catch { /* already failing */ } }
+    try { fs.mkdirSync(dataDir, { recursive: true }); const f = path.join(dataDir, 'state.json'), st = readJson(f, {}); st.lastError = { at: new Date().toISOString(), message: e.message }; writeAtomic(f, JSON.stringify(st)); } catch { /* nothing more we can do */ }
+    // the failure notice goes through the outbox like any alert: one per hour at most, recorded, retried
+    try { const f = path.join(dataDir, 'outbox.json'), box = readJson(f, null) || emptyOutbox(), now = Date.now();
+      enqueue(box, { id: `failure|${new Date(now).toISOString().slice(0, 13)}`, kind: 'failure', title: 'Scan failed', text: `PrecisionTimer scan FAILED: ${e.message}\nThe board is not updating until this is fixed (GitHub → Actions → PrecisionTimer scan).` }, now, { channel });
+      writeAtomic(f, JSON.stringify(box)); if (deliverNow) await deliverOutbox({ dataDir, notify }); else writeDelivery(dataDir, box, now, channel); } catch { /* already failing */ }
     process.exit(1);
   }
 }
